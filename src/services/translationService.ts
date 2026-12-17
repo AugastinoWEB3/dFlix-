@@ -17,7 +17,7 @@ export interface TranslatedArticleData {
 
 const STORAGE_PREFIX = 'dflix_article_tr_v1::';
 const MAX_PERSISTED_TRANSLATIONS = 30;
-const TRANSLATION_REQUEST_TIMEOUT_MS = 45000;
+const TRANSLATION_REQUEST_TIMEOUT_MS = 65000;
 
 const memoryCache = new Map<string, TranslatedArticleData>();
 const inFlightRequests = new Map<string, Promise<TranslatedArticleData>>();
