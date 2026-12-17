@@ -1,0 +1,8 @@
+node_modules/
+dist/
+dflix-plus-v*/
+dflix-plus-v*.zip
+.env*
+!.env.example
+.git/
+.aistudio/
