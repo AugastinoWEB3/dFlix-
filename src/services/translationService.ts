@@ -17,10 +17,73 @@ export interface TranslatedArticleData {
 
 const STORAGE_PREFIX = 'dflix_article_tr_v1::';
 const MAX_PERSISTED_TRANSLATIONS = 30;
+const TRANSLATION_REQUEST_TIMEOUT_MS = 45000;
 
 const memoryCache = new Map<string, TranslatedArticleData>();
 const inFlightRequests = new Map<string, Promise<TranslatedArticleData>>();
 const detectedSourceLangCache = new Map<string, string>();
+
+function resolveApiBaseUrl(): string {
+  const envUrl =
+    typeof import.meta !== 'undefined' &&
+    import.meta.env &&
+    typeof import.meta.env.VITE_API_BASE_URL === 'string'
+      ? import.meta.env.VITE_API_BASE_URL.trim()
+      : '';
+
+  const metaUrl =
+    typeof document !== 'undefined'
+      ? document.querySelector('meta[name="dflix-api-base"]')?.getAttribute('content')?.trim() || ''
+      : '';
+
+  const candidate = envUrl || metaUrl;
+  if (!candidate) return '';
+
+  try {
+    const parsed = new URL(candidate);
+    const isLocalHttp =
+      parsed.protocol === 'http:' &&
+      (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1');
+    if (parsed.protocol === 'https:' || isLocalHttp) {
+      return candidate.replace(/\/+$/, '');
+    }
+  } catch {
+    // Ignore malformed base URL and fall back to relative path
+  }
+  return '';
+}
+
+function buildTranslationEndpoint(path: '/api/translate-article' | '/api/translate-comment'): {
+  url: string;
+  hasExternalBase: boolean;
+} {
+  const base = resolveApiBaseUrl();
+  return {
+    url: `${base}${path}`,
+    hasExternalBase: Boolean(base),
+  };
+}
+
+async function postTranslationJson(url: string, body: unknown): Promise<Response> {
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timeoutId =
+    controller && typeof window !== 'undefined'
+      ? window.setTimeout(() => controller.abort(), TRANSLATION_REQUEST_TIMEOUT_MS)
+      : null;
+
+  try {
+    return await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      signal: controller?.signal,
+    });
+  } finally {
+    if (timeoutId !== null && typeof window !== 'undefined') {
+      window.clearTimeout(timeoutId);
+    }
+  }
+}
 
 function fnv1aHash(input: string): string {
   let hash = 0x811c9dc5;
@@ -229,23 +292,27 @@ export async function translateNewsArticle(
   }
 
   const promise = (async (): Promise<TranslatedArticleData> => {
+    const { url: endpointUrl, hasExternalBase } = buildTranslationEndpoint('/api/translate-article');
     let response: Response;
     try {
-      response = await fetch('/api/translate-article', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          articleId: article.id,
-          sourceVersion,
-          targetLanguage: langMeta.code,
-          headline: article.headline,
-          summary: article.summary || '',
-          contentHtml: article.contentHtml || '',
-          galleryCaptions,
-        }),
+      response = await postTranslationJson(endpointUrl, {
+        articleId: article.id,
+        sourceVersion,
+        targetLanguage: langMeta.code,
+        headline: article.headline,
+        summary: article.summary || '',
+        contentHtml: article.contentHtml || '',
+        galleryCaptions,
       });
-    } catch {
-      throw new Error('Network error while connecting to the translation service. Please try again.');
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        throw new Error('Translation request timed out. Please try again.');
+      }
+      throw new Error(
+        hasExternalBase
+          ? 'Network error while connecting to the translation service. Please try again.'
+          : 'Unable to reach the translation backend from this host. Ensure the dFlix+ API server is hosted and configured.'
+      );
     }
 
     let payload: {
@@ -261,6 +328,11 @@ export async function translateNewsArticle(
     try {
       payload = await response.json();
     } catch {
+      if (!hasExternalBase && (response.status === 404 || response.status === 405)) {
+        throw new Error(
+          'Translation service requires an externally hosted dFlix+ backend when running on static Mini App hosting.'
+        );
+      }
       throw new Error('Unexpected response from translation service. Please try again.');
     }
 
@@ -515,20 +587,24 @@ export async function translateCommentText(
   }
 
   const promise = (async (): Promise<TranslatedCommentData> => {
+    const { url: endpointUrl, hasExternalBase } = buildTranslationEndpoint('/api/translate-comment');
     let response: Response;
     try {
-      response = await fetch('/api/translate-comment', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          commentId: comment.id,
-          sourceVersion,
-          targetLanguage: langMeta.code,
-          text: comment.body,
-        }),
+      response = await postTranslationJson(endpointUrl, {
+        commentId: comment.id,
+        sourceVersion,
+        targetLanguage: langMeta.code,
+        text: comment.body,
       });
-    } catch {
-      throw new Error('Network error while connecting to the translation service. Please try again.');
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        throw new Error('Translation request timed out. Please try again.');
+      }
+      throw new Error(
+        hasExternalBase
+          ? 'Network error while connecting to the translation service. Please try again.'
+          : 'Unable to reach the translation backend from this host. Ensure the dFlix+ API server is hosted and configured.'
+      );
     }
 
     let payload: {
@@ -541,6 +617,11 @@ export async function translateCommentText(
     try {
       payload = await response.json();
     } catch {
+      if (!hasExternalBase && (response.status === 404 || response.status === 405)) {
+        throw new Error(
+          'Translation service requires an externally hosted dFlix+ backend when running on static Mini App hosting.'
+        );
+      }
       throw new Error('Unexpected response from translation service. Please try again.');
     }
 

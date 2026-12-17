@@ -108,7 +108,7 @@ function stripDangerousHtml(html: string): string {
     .replace(/javascript\s*:/gi, '');
 }
 
-const ARTICLE_TRANSLATION_MODELS = ['gemini-4-hydrogen', 'gemini-3.5-flash-lite'] as const;
+const ARTICLE_TRANSLATION_MODELS = ['gemini-3.5-flash-lite', 'gemini-4-hydrogen'] as const;
 const COMMENT_TRANSLATION_MODELS = ['gemini-3.5-flash-lite', 'gemini-4-hydrogen'] as const;
 const modelCooldownUntil = new Map<string, number>();
 
@@ -601,6 +601,35 @@ async function handleTranslateComment(req: Request, res: Response): Promise<void
 async function startServer(): Promise<void> {
   const app = express();
   app.use(express.json({ limit: '512kb' }));
+
+  app.use('/api', (req, res, next) => {
+    const allowedOrigins = (process.env.ALLOWED_ORIGINS || '').trim();
+    const requestOrigin = typeof req.headers.origin === 'string' ? req.headers.origin : '';
+    if (!allowedOrigins) {
+      res.setHeader('Access-Control-Allow-Origin', '*');
+    } else {
+      const list = allowedOrigins
+        .split(',')
+        .map((o) => o.trim())
+        .filter(Boolean);
+      if (requestOrigin && list.includes(requestOrigin)) {
+        res.setHeader('Access-Control-Allow-Origin', requestOrigin);
+        res.setHeader('Vary', 'Origin');
+      }
+    }
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+    res.setHeader('Access-Control-Max-Age', '86400');
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+    next();
+  });
+
+  app.get('/api/health', (_req, res) => {
+    res.json({ ok: true, service: 'dflix-translation-api' });
+  });
 
   app.post('/api/translate-article', (req, res) => {
     void handleTranslateArticle(req, res);
