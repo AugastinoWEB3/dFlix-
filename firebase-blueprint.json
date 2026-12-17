@@ -1,0 +1,829 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private user account profile, preferences, and VIP membership state.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "format": "email", "maxLength": 254 },
+        "displayName": { "type": "string", "maxLength": 100 },
+        "username": { "type": "string", "maxLength": 60 },
+        "photoURL": { "type": "string", "maxLength": 1000 },
+        "theme": { "type": "string", "enum": ["dark", "light"] },
+        "language": { "type": "string", "maxLength": 20 },
+        "notificationsEnabled": { "type": "boolean" },
+        "emailUpdatesEnabled": { "type": "boolean" },
+        "notificationPreferences": {
+          "type": "object",
+          "description": "Per-category automatic release notification toggles (newMovies, newSeries, newSeasons, newEpisodes, newVideos, newNews)."
+        },
+        "privacyShowHistory": { "type": "boolean" },
+        "vipStatus": { "type": "string", "enum": ["none", "weekly", "monthly", "annual", "expired"] },
+        "vipExpiresAt": { "type": "string", "maxLength": 40 },
+        "authProvider": { "type": "string", "maxLength": 40 },
+        "lastActiveAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "uid",
+        "email",
+        "displayName",
+        "username",
+        "photoURL",
+        "theme",
+        "language",
+        "notificationsEnabled",
+        "emailUpdatesEnabled",
+        "privacyShowHistory",
+        "vipStatus",
+        "vipExpiresAt",
+        "authProvider",
+        "lastActiveAt",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "MyListItem": {
+      "title": "MyListItem",
+      "description": "Saved watchlist item tied to a user.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "contentId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "contentType": { "type": "string", "enum": ["movie", "series", "video"] },
+        "title": { "type": "string", "maxLength": 200 },
+        "posterUrl": { "type": "string", "maxLength": 1000 },
+        "releaseYear": { "type": "number" },
+        "category": { "type": "string", "maxLength": 100 },
+        "duration": { "type": "string", "maxLength": 40 },
+        "contentRating": { "type": "string", "maxLength": 20 },
+        "addedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "userId",
+        "contentId",
+        "contentType",
+        "title",
+        "posterUrl",
+        "releaseYear",
+        "category",
+        "duration",
+        "contentRating",
+        "addedAt"
+      ]
+    },
+    "WatchHistoryItem": {
+      "title": "WatchHistoryItem",
+      "description": "User playback progress and Continue Watching state.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "contentId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "contentType": { "type": "string", "enum": ["movie", "episode", "video"] },
+        "seriesId": { "type": "string", "maxLength": 128 },
+        "seasonId": { "type": "string", "maxLength": 128 },
+        "seasonNumber": { "type": "number" },
+        "episodeNumber": { "type": "number" },
+        "title": { "type": "string", "maxLength": 200 },
+        "subtitle": { "type": "string", "maxLength": 200 },
+        "posterUrl": { "type": "string", "maxLength": 1000 },
+        "backdropUrl": { "type": "string", "maxLength": 1000 },
+        "progressSeconds": { "type": "number" },
+        "durationSeconds": { "type": "number" },
+        "completed": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "userId",
+        "contentId",
+        "contentType",
+        "seriesId",
+        "seasonId",
+        "seasonNumber",
+        "episodeNumber",
+        "title",
+        "subtitle",
+        "posterUrl",
+        "backdropUrl",
+        "progressSeconds",
+        "durationSeconds",
+        "completed",
+        "updatedAt"
+      ]
+    },
+    "SearchHistoryItem": {
+      "title": "SearchHistoryItem",
+      "description": "User recent search record.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "query": { "type": "string", "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "query", "createdAt"]
+    },
+    "NotificationRead": {
+      "title": "NotificationRead",
+      "description": "Per-user read marker for a platform notification.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "notificationId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "readAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "notificationId", "readAt"]
+    },
+    "NotificationDeletion": {
+      "title": "NotificationDeletion",
+      "description": "Per-user deletion marker hiding a shared notification exclusively for that user.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "notificationId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "deletedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "notificationId", "deletedAt"]
+    },
+    "AdminRecord": {
+      "title": "AdminRecord",
+      "description": "Role-based administrator assignment document.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "format": "email", "maxLength": 254 },
+        "displayName": { "type": "string", "maxLength": 100 },
+        "role": { "type": "string", "enum": ["super_admin", "content_admin", "analytics_admin"] },
+        "assignedBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "displayName", "role", "assignedBy", "createdAt", "updatedAt"]
+    },
+    "Movie": {
+      "title": "Movie",
+      "description": "Feature film metadata and streaming configuration.",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "description": { "type": "string", "maxLength": 4000 },
+        "posterUrl": { "type": "string", "maxLength": 1000 },
+        "backdropUrl": { "type": "string", "maxLength": 1000 },
+        "releaseYear": { "type": "number" },
+        "genre": { "type": "string", "maxLength": 100 },
+        "category": { "type": "string", "maxLength": 100 },
+        "duration": { "type": "string", "maxLength": 40 },
+        "durationSeconds": { "type": "number" },
+        "contentRating": { "type": "string", "maxLength": 20 },
+        "cast": { "type": "array", "description": "Up to 25 cast member names." },
+        "director": { "type": "string", "maxLength": 120 },
+        "language": { "type": "string", "maxLength": 60 },
+        "subtitleTracks": { "type": "array", "description": "Up to 15 subtitle entries (lang::label::url)." },
+        "trailerUrl": { "type": "string", "maxLength": 1000 },
+        "videoUrl": { "type": "string", "maxLength": 1000 },
+        "isTrending": { "type": "boolean" },
+        "isPopular": { "type": "boolean" },
+        "isVip": { "type": "boolean" },
+        "status": { "type": "string", "enum": ["published", "draft", "unpublished"] },
+        "viewsCount": { "type": "number" },
+        "uniqueViewsCount": { "type": "number" },
+        "likesCount": { "type": "number" },
+        "completionsCount": { "type": "number" },
+        "totalWatchSeconds": { "type": "number" },
+        "createdBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "title",
+        "description",
+        "posterUrl",
+        "backdropUrl",
+        "releaseYear",
+        "genre",
+        "category",
+        "duration",
+        "durationSeconds",
+        "contentRating",
+        "cast",
+        "director",
+        "language",
+        "subtitleTracks",
+        "trailerUrl",
+        "videoUrl",
+        "isTrending",
+        "isPopular",
+        "isVip",
+        "status",
+        "viewsCount",
+        "likesCount",
+        "completionsCount",
+        "totalWatchSeconds",
+        "createdBy",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Series": {
+      "title": "Series",
+      "description": "TV series parent record with seasons subcollection.",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "description": { "type": "string", "maxLength": 4000 },
+        "posterUrl": { "type": "string", "maxLength": 1000 },
+        "backdropUrl": { "type": "string", "maxLength": 1000 },
+        "releaseYear": { "type": "number" },
+        "genre": { "type": "string", "maxLength": 100 },
+        "category": { "type": "string", "maxLength": 100 },
+        "contentRating": { "type": "string", "maxLength": 20 },
+        "cast": { "type": "array" },
+        "creator": { "type": "string", "maxLength": 120 },
+        "language": { "type": "string", "maxLength": 60 },
+        "seasonsCount": { "type": "number" },
+        "episodesCount": { "type": "number" },
+        "trailerUrl": { "type": "string", "maxLength": 1000 },
+        "isFeatured": { "type": "boolean" },
+        "isPopular": { "type": "boolean" },
+        "isTrending": { "type": "boolean" },
+        "isVip": { "type": "boolean" },
+        "status": { "type": "string", "enum": ["published", "draft", "unpublished"] },
+        "viewsCount": { "type": "number" },
+        "uniqueViewsCount": { "type": "number" },
+        "likesCount": { "type": "number" },
+        "createdBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "title",
+        "description",
+        "posterUrl",
+        "backdropUrl",
+        "releaseYear",
+        "genre",
+        "category",
+        "contentRating",
+        "cast",
+        "creator",
+        "language",
+        "seasonsCount",
+        "episodesCount",
+        "trailerUrl",
+        "isFeatured",
+        "isPopular",
+        "isTrending",
+        "isVip",
+        "status",
+        "viewsCount",
+        "likesCount",
+        "createdBy",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Season": {
+      "title": "Season",
+      "description": "Independent season belonging to a TV series.",
+      "type": "object",
+      "properties": {
+        "seriesId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "seasonNumber": { "type": "number" },
+        "title": { "type": "string", "maxLength": 200 },
+        "description": { "type": "string", "maxLength": 2000 },
+        "posterUrl": { "type": "string", "maxLength": 1000 },
+        "releaseYear": { "type": "number" },
+        "episodesCount": { "type": "number" },
+        "status": { "type": "string", "enum": ["published", "draft", "unpublished"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "seriesId",
+        "seasonNumber",
+        "title",
+        "description",
+        "posterUrl",
+        "releaseYear",
+        "episodesCount",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Episode": {
+      "title": "Episode",
+      "description": "Independent episode inside a season.",
+      "type": "object",
+      "properties": {
+        "seriesId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "seasonId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "seasonNumber": { "type": "number" },
+        "episodeNumber": { "type": "number" },
+        "sortOrder": { "type": "number" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "description": { "type": "string", "maxLength": 3000 },
+        "thumbnailUrl": { "type": "string", "maxLength": 1000 },
+        "duration": { "type": "string", "maxLength": 40 },
+        "durationSeconds": { "type": "number" },
+        "releaseDate": { "type": "string", "maxLength": 40 },
+        "videoUrl": { "type": "string", "maxLength": 1000 },
+        "subtitleTracks": { "type": "array" },
+        "status": { "type": "string", "enum": ["published", "draft", "unpublished"] },
+        "viewsCount": { "type": "number" },
+        "uniqueViewsCount": { "type": "number" },
+        "likesCount": { "type": "number" },
+        "completionsCount": { "type": "number" },
+        "totalWatchSeconds": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "seriesId",
+        "seasonId",
+        "seasonNumber",
+        "episodeNumber",
+        "sortOrder",
+        "title",
+        "description",
+        "thumbnailUrl",
+        "duration",
+        "durationSeconds",
+        "releaseDate",
+        "videoUrl",
+        "subtitleTracks",
+        "status",
+        "viewsCount",
+        "completionsCount",
+        "totalWatchSeconds",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Video": {
+      "title": "Video",
+      "description": "Standalone video content (documentaries, interviews, music videos, trailers, shorts).",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "description": { "type": "string", "maxLength": 4000 },
+        "thumbnailUrl": { "type": "string", "maxLength": 1000 },
+        "category": { "type": "string", "maxLength": 100 },
+        "genre": { "type": "string", "maxLength": 100 },
+        "duration": { "type": "string", "maxLength": 40 },
+        "durationSeconds": { "type": "number" },
+        "uploadDate": { "type": "string", "maxLength": 40 },
+        "videoUrl": { "type": "string", "maxLength": 1000 },
+        "subtitleTracks": { "type": "array" },
+        "creatorName": { "type": "string", "maxLength": 120 },
+        "contentRating": { "type": "string", "maxLength": 20 },
+        "isTrending": { "type": "boolean" },
+        "isVip": { "type": "boolean" },
+        "status": { "type": "string", "enum": ["published", "draft", "unpublished"] },
+        "viewsCount": { "type": "number" },
+        "uniqueViewsCount": { "type": "number" },
+        "likesCount": { "type": "number" },
+        "completionsCount": { "type": "number" },
+        "totalWatchSeconds": { "type": "number" },
+        "createdBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "title",
+        "description",
+        "thumbnailUrl",
+        "category",
+        "genre",
+        "duration",
+        "durationSeconds",
+        "uploadDate",
+        "videoUrl",
+        "subtitleTracks",
+        "creatorName",
+        "contentRating",
+        "isTrending",
+        "isVip",
+        "status",
+        "viewsCount",
+        "likesCount",
+        "completionsCount",
+        "totalWatchSeconds",
+        "createdBy",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "NewsArticle": {
+      "title": "NewsArticle",
+      "description": "Independent editorial news and rich-text article.",
+      "type": "object",
+      "properties": {
+        "headline": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "summary": { "type": "string", "maxLength": 600 },
+        "coverImageUrl": { "type": "string", "maxLength": 1000 },
+        "galleryImages": { "type": "array" },
+        "author": { "type": "string", "maxLength": 120 },
+        "category": { "type": "string", "maxLength": 100 },
+        "publishedDate": { "type": "string", "maxLength": 40 },
+        "contentHtml": { "type": "string", "maxLength": 100000 },
+        "readTimeMinutes": { "type": "number" },
+        "tags": { "type": "array" },
+        "isFeatured": { "type": "boolean" },
+        "isTrending": { "type": "boolean" },
+        "status": { "type": "string", "enum": ["published", "draft", "unpublished"] },
+        "viewsCount": { "type": "number" },
+        "uniqueViewsCount": { "type": "number" },
+        "likesCount": { "type": "number" },
+        "createdBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "headline",
+        "summary",
+        "coverImageUrl",
+        "galleryImages",
+        "author",
+        "category",
+        "publishedDate",
+        "contentHtml",
+        "readTimeMinutes",
+        "tags",
+        "isFeatured",
+        "isTrending",
+        "status",
+        "viewsCount",
+        "likesCount",
+        "createdBy",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Category": {
+      "title": "Category",
+      "description": "Managed content category.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "slug": { "type": "string", "maxLength": 100, "pattern": "^[a-z0-9\\-]+$" },
+        "scope": { "type": "string", "enum": ["movie", "series", "video", "news", "all"] },
+        "description": { "type": "string", "maxLength": 400 },
+        "sortOrder": { "type": "number" },
+        "status": { "type": "string", "enum": ["published", "draft", "unpublished"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["name", "slug", "scope", "description", "sortOrder", "status", "createdAt", "updatedAt"]
+    },
+    "Genre": {
+      "title": "Genre",
+      "description": "Managed entertainment genre.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "slug": { "type": "string", "maxLength": 100, "pattern": "^[a-z0-9\\-]+$" },
+        "description": { "type": "string", "maxLength": 400 },
+        "sortOrder": { "type": "number" },
+        "status": { "type": "string", "enum": ["published", "draft", "unpublished"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["name", "slug", "description", "sortOrder", "status", "createdAt", "updatedAt"]
+    },
+    "HeroBanner": {
+      "title": "HeroBanner",
+      "description": "Home page hero carousel slide managed from Admin CMS.",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "description": { "type": "string", "maxLength": 500 },
+        "backdropUrl": { "type": "string", "maxLength": 1000 },
+        "contentType": { "type": "string", "enum": ["movie", "series", "video", "news", "promo"] },
+        "contentId": { "type": "string", "maxLength": 128 },
+        "category": { "type": "string", "maxLength": 80 },
+        "genre": { "type": "string", "maxLength": 80 },
+        "releaseYear": { "type": "number" },
+        "contentRating": { "type": "string", "maxLength": 20 },
+        "ctaLabel": { "type": "string", "maxLength": 60 },
+        "ctaUrl": { "type": "string", "maxLength": 500 },
+        "displayOrder": { "type": "number" },
+        "isActive": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "title",
+        "description",
+        "backdropUrl",
+        "contentType",
+        "contentId",
+        "category",
+        "genre",
+        "releaseYear",
+        "contentRating",
+        "ctaLabel",
+        "ctaUrl",
+        "displayOrder",
+        "isActive",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "LikeRecord": {
+      "title": "LikeRecord",
+      "description": "Deduplicated user like document keyed by userId_contentType_contentId.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "contentId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "contentType": { "type": "string", "enum": ["movie", "series", "video", "news", "comment", "episode"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "contentId", "contentType", "createdAt"]
+    },
+    "ContentViewRecord": {
+      "title": "ContentViewRecord",
+      "description": "Database-enforced unique view record keyed by userId_contentType_contentId.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "contentId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "contentType": { "type": "string", "enum": ["movie", "series", "video", "news", "episode"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "contentId", "contentType", "createdAt"]
+    },
+    "Comment": {
+      "title": "Comment",
+      "description": "User comment or reply on media and news items.",
+      "type": "object",
+      "properties": {
+        "contentId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "contentType": { "type": "string", "enum": ["movie", "series", "video", "news"] },
+        "parentId": { "type": "string", "maxLength": 128 },
+        "userId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "authorName": { "type": "string", "maxLength": 100 },
+        "authorPhotoUrl": { "type": "string", "maxLength": 1000 },
+        "body": { "type": "string", "minLength": 1, "maxLength": 2000 },
+        "likesCount": { "type": "number" },
+        "status": { "type": "string", "enum": ["visible", "hidden"] },
+        "edited": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "contentId",
+        "contentType",
+        "parentId",
+        "userId",
+        "authorName",
+        "authorPhotoUrl",
+        "body",
+        "likesCount",
+        "status",
+        "edited",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Notification": {
+      "title": "Notification",
+      "description": "In-app notification broadcast created automatically on publish or manually by administrators.",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string", "minLength": 1, "maxLength": 180 },
+        "message": { "type": "string", "minLength": 1, "maxLength": 800 },
+        "type": { "type": "string", "enum": ["new_movie", "new_series", "new_season", "new_episode", "new_video", "news", "announcement"] },
+        "contentType": { "type": "string", "maxLength": 40 },
+        "contentId": { "type": "string", "maxLength": 128 },
+        "seriesId": { "type": "string", "maxLength": 128 },
+        "seasonId": { "type": "string", "maxLength": 128 },
+        "isAuto": { "type": "boolean" },
+        "imageUrl": { "type": "string", "maxLength": 1000 },
+        "status": { "type": "string", "enum": ["published", "draft"] },
+        "createdBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["title", "message", "type", "contentType", "contentId", "imageUrl", "status", "createdBy", "createdAt"]
+    },
+    "AnalyticsSession": {
+      "title": "AnalyticsSession",
+      "description": "Deduplicated user session tracking document for real analytics.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "visitorId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "dateKey": { "type": "string", "maxLength": 10, "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" },
+        "monthKey": { "type": "string", "maxLength": 7, "pattern": "^[0-9]{4}-[0-9]{2}$" },
+        "yearKey": { "type": "string", "maxLength": 4, "pattern": "^[0-9]{4}$" },
+        "deviceCategory": { "type": "string", "enum": ["desktop", "mobile", "tablet"] },
+        "isNewUser": { "type": "boolean" },
+        "pageViews": { "type": "number" },
+        "contentViews": { "type": "number" },
+        "watchSeconds": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "userId",
+        "visitorId",
+        "dateKey",
+        "monthKey",
+        "yearKey",
+        "deviceCategory",
+        "isNewUser",
+        "pageViews",
+        "contentViews",
+        "watchSeconds",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AnalyticsSearchLog": {
+      "title": "AnalyticsSearchLog",
+      "description": "Recorded search query activity for Admin analytics.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "query": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "resultsCount": { "type": "number" },
+        "dateKey": { "type": "string", "maxLength": 10, "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "query", "resultsCount", "dateKey", "createdAt"]
+    },
+    "VipPlan": {
+      "title": "VipPlan",
+      "description": "Integration-ready VIP membership tier definition for future DTC Payments.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "billingCycle": { "type": "string", "enum": ["weekly", "monthly", "annual"] },
+        "priceLabel": { "type": "string", "maxLength": 40 },
+        "currency": { "type": "string", "maxLength": 12 },
+        "features": { "type": "array" },
+        "paymentGatewayStatus": { "type": "string", "enum": ["integration_ready"] },
+        "isActive": { "type": "boolean" },
+        "sortOrder": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["name", "billingCycle", "priceLabel", "currency", "features", "paymentGatewayStatus", "isActive", "sortOrder", "updatedAt"]
+    },
+    "VipSubscription": {
+      "title": "VipSubscription",
+      "description": "User VIP subscription status record prepared for future DTC Payments verification.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "planId": { "type": "string", "maxLength": 128 },
+        "billingCycle": { "type": "string", "enum": ["weekly", "monthly", "annual"] },
+        "status": { "type": "string", "enum": ["pending_integration", "active", "expired", "cancelled"] },
+        "provider": { "type": "string", "enum": ["dtc_payments"] },
+        "startedAt": { "type": "string", "maxLength": 40 },
+        "expiresAt": { "type": "string", "maxLength": 40 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "planId", "billingCycle", "status", "provider", "startedAt", "expiresAt", "updatedAt"]
+    },
+    "SystemConfig": {
+      "title": "SystemConfig",
+      "description": "Global platform configuration and integration readiness flags.",
+      "type": "object",
+      "properties": {
+        "catalogInitialized": { "type": "boolean" },
+        "siteName": { "type": "string", "maxLength": 80 },
+        "supportEmail": { "type": "string", "maxLength": 254 },
+        "dtcPaymentsStatus": { "type": "string", "enum": ["awaiting_credentials", "configured"] },
+        "deltaAuthStatus": { "type": "string", "enum": ["firebase_active_delta_ready", "delta_connected"] },
+        "aiTranslationStatus": { "type": "string", "enum": ["framework_ready", "enabled"] },
+        "updatedBy": { "type": "string", "maxLength": 128 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "catalogInitialized",
+        "siteName",
+        "supportEmail",
+        "dtcPaymentsStatus",
+        "deltaAuthStatus",
+        "aiTranslationStatus",
+        "updatedBy",
+        "updatedAt"
+      ]
+    },
+    "ViewsResetMeta": {
+      "title": "ViewsResetMeta",
+      "description": "Idempotent sentinel tracking one-time Super Admin views reset completion for movies, series, videos, and news.",
+      "type": "object",
+      "properties": {
+        "resetVersion": { "type": "number" },
+        "resetBy": { "type": "string", "maxLength": 128 },
+        "resetAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["resetVersion", "resetBy", "resetAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private user profile and saved preferences (PII isolated to owner or admin)."
+    },
+    "/users/{userId}/myList/{itemId}": {
+      "schema": { "$ref": "#/entities/MyListItem" },
+      "description": "User personal watchlist with deduplicated IDs."
+    },
+    "/users/{userId}/watchHistory/{historyId}": {
+      "schema": { "$ref": "#/entities/WatchHistoryItem" },
+      "description": "User watch progress and Continue Watching records."
+    },
+    "/users/{userId}/searchHistory/{searchId}": {
+      "schema": { "$ref": "#/entities/SearchHistoryItem" },
+      "description": "User recent search queries."
+    },
+    "/users/{userId}/notificationReads/{notificationId}": {
+      "schema": { "$ref": "#/entities/NotificationRead" },
+      "description": "Tracks which notifications a user has marked as read."
+    },
+    "/users/{userId}/notificationDeletions/{notificationId}": {
+      "schema": { "$ref": "#/entities/NotificationDeletion" },
+      "description": "Tracks which shared notifications an individual user has deleted from their own view."
+    },
+    "/admins/{userId}": {
+      "schema": { "$ref": "#/entities/AdminRecord" },
+      "description": "Administrator RBAC role assignments managed by Super Admin."
+    },
+    "/movies/{movieId}": {
+      "schema": { "$ref": "#/entities/Movie" },
+      "description": "Movies catalog."
+    },
+    "/series/{seriesId}": {
+      "schema": { "$ref": "#/entities/Series" },
+      "description": "TV Series catalog."
+    },
+    "/series/{seriesId}/seasons/{seasonId}": {
+      "schema": { "$ref": "#/entities/Season" },
+      "description": "Independent seasons belonging to a TV series."
+    },
+    "/series/{seriesId}/seasons/{seasonId}/episodes/{episodeId}": {
+      "schema": { "$ref": "#/entities/Episode" },
+      "description": "Independent episodes belonging to a season."
+    },
+    "/videos/{videoId}": {
+      "schema": { "$ref": "#/entities/Video" },
+      "description": "Standalone videos catalog."
+    },
+    "/news/{articleId}": {
+      "schema": { "$ref": "#/entities/NewsArticle" },
+      "description": "Independent news and rich-text editorial articles."
+    },
+    "/categories/{categoryId}": {
+      "schema": { "$ref": "#/entities/Category" },
+      "description": "Content categories."
+    },
+    "/genres/{genreId}": {
+      "schema": { "$ref": "#/entities/Genre" },
+      "description": "Entertainment genres."
+    },
+    "/heroBanners/{bannerId}": {
+      "schema": { "$ref": "#/entities/HeroBanner" },
+      "description": "Home hero carousel slides."
+    },
+    "/likes/{likeId}": {
+      "schema": { "$ref": "#/entities/LikeRecord" },
+      "description": "User like records keyed by userId_contentType_contentId."
+    },
+    "/contentViews/{viewId}": {
+      "schema": { "$ref": "#/entities/ContentViewRecord" },
+      "description": "Database-enforced unique view records keyed by userId_contentType_contentId."
+    },
+    "/comments/{commentId}": {
+      "schema": { "$ref": "#/entities/Comment" },
+      "description": "Authenticated user comments and replies."
+    },
+    "/notifications/{notificationId}": {
+      "schema": { "$ref": "#/entities/Notification" },
+      "description": "Admin platform notifications."
+    },
+    "/analyticsSessions/{sessionId}": {
+      "schema": { "$ref": "#/entities/AnalyticsSession" },
+      "description": "Deduplicated real user analytics sessions."
+    },
+    "/analyticsSearchLogs/{logId}": {
+      "schema": { "$ref": "#/entities/AnalyticsSearchLog" },
+      "description": "Real search activity logs for admin analytics."
+    },
+    "/vipPlans/{planId}": {
+      "schema": { "$ref": "#/entities/VipPlan" },
+      "description": "VIP subscription tier definitions."
+    },
+    "/vipSubscriptions/{subId}": {
+      "schema": { "$ref": "#/entities/VipSubscription" },
+      "description": "User VIP membership status records."
+    },
+    "/systemMeta/{docId}": {
+      "schema": { "$ref": "#/entities/SystemConfig" },
+      "description": "Global platform configuration (/config) and Super Admin reset sentinels (/viewsReset)."
+    }
+  }
+}

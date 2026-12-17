@@ -1,0 +1,6 @@
+{
+  "name": "dFlix+",
+  "description": "Independent digital entertainment and media streaming platform for Movies, TV Series, Videos, and News.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
