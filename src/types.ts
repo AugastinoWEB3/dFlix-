@@ -429,11 +429,11 @@ export interface SystemConfig {
 }
 
 export const BRAND_ASSETS = {
-  logo: '/assets/aistudio/1796580301820_594e86b0.jpg',
-  heroSavanna: '/src/assets/images/hero_savanna_horizon_1796588066354.jpg',
-  posterObsidian: '/src/assets/images/poster_obsidian_echo_1796588067603.jpg',
-  posterEmerald: '/src/assets/images/poster_emerald_crown_1796588068112.jpg',
-  backdropCoastal: '/src/assets/images/backdrop_coastal_pulse_1796588069149.jpg',
-  thumbSoundstage: '/src/assets/images/thumb_lagos_soundstage_1796588070988.jpg',
-  newsFestival: '/src/assets/images/news_film_festival_1796588071680.jpg',
+  logo: './assets/aistudio/1796580301820_594e86b0.jpg',
+  heroSavanna: './src/assets/images/hero_savanna_horizon_1796588066354.jpg',
+  posterObsidian: './src/assets/images/poster_obsidian_echo_1796588067603.jpg',
+  posterEmerald: './src/assets/images/poster_emerald_crown_1796588068112.jpg',
+  backdropCoastal: './src/assets/images/backdrop_coastal_pulse_1796588069149.jpg',
+  thumbSoundstage: './src/assets/images/thumb_lagos_soundstage_1796588070988.jpg',
+  newsFestival: './src/assets/images/news_film_festival_1796588071680.jpg',
 } as const;

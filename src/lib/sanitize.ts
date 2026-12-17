@@ -5,7 +5,7 @@ const ALLOWED_URL_PROTOCOLS = new Set(['http:', 'https:']);
 
 /**
  * Validates and normalizes media/navigation URLs.
- * Allows safe root-relative paths (/assets/..., /src/assets/...) and http(s) URLs.
+ * Allows safe root-relative (/assets/..., /src/assets/...), relative (./assets/..., ./src/assets/...), and http(s) URLs.
  * Blocks javascript:, vbscript:, and untrusted data: schemes.
  */
 export function safeUrl(raw: string | undefined | null): string {
@@ -13,6 +13,9 @@ export function safeUrl(raw: string | undefined | null): string {
   const trimmed = raw.trim();
   if (!trimmed) return '';
   if (trimmed.startsWith('/') && !trimmed.startsWith('//')) {
+    return trimmed.slice(0, 1000);
+  }
+  if ((trimmed.startsWith('./assets/') || trimmed.startsWith('./src/assets/')) && !trimmed.includes('..')) {
     return trimmed.slice(0, 1000);
   }
   try {
@@ -36,7 +39,7 @@ export function sanitizeHtml(dirty: string): string {
     ALLOWED_ATTR: [
       'href', 'target', 'rel', 'src', 'alt', 'title', 'width', 'style', 'class',
     ],
-    ALLOWED_URI_REGEXP: /^(?:(?:https?|\/assets\/|\/src\/assets\/)|[^a-z]|[a-z+.-]+(?:[^a-z+.\-:]|$))/i,
+    ALLOWED_URI_REGEXP: /^(?:(?:https?|\.?\/assets\/|\.?\/src\/assets\/)|[^a-z]|[a-z+.-]+(?:[^a-z+.\-:]|$))/i,
     FORBID_TAGS: ['script', 'iframe', 'object', 'embed', 'form', 'input', 'style'],
     FORBID_ATTR: ['onerror', 'onload', 'onclick', 'onmouseover', 'onfocus'],
   }).slice(0, 100000);
