@@ -13,10 +13,12 @@ import { clampString, safeAvatarUrl, safeUrl } from '../lib/sanitize';
 import { ensureAnalyticsSession } from '../services/firestoreService';
 import {
   fetchDeltaAccountInfo,
+  fetchDeltaNotificationState,
   fetchDeltaProfileByDid,
   isDeltaEnvironment,
   requestDeltaIdentToken,
   syncDeltaProfileWithBackend,
+  updateDeltaNotificationPreferences,
   verifyDeltaTokenWithBackend,
 } from '../services/deltaAuthService';
 import {
@@ -24,6 +26,7 @@ import {
   type AdminRole,
   type DeltaAuthState,
   type DeltaCloudBridgeMode,
+  type DeltaNotificationState,
   type DeltaVerifiedUser,
   type NotificationCategoryPreferences,
   type ThemeMode,
@@ -90,6 +93,10 @@ interface AuthContextValue {
   effectiveAvatarUrl: string;
   effectiveUserId: string | null;
   effectiveLikeOwnerId: string | null;
+  effectiveNotificationsEnabled: boolean;
+  effectiveEmailUpdatesEnabled: boolean;
+  effectiveNotificationPreferences: NotificationCategoryPreferences;
+  deltaProfileLoading: boolean;
   startDeltaAuth: () => Promise<void>;
   getDeltaSessionToken: () => string | null;
   getAdminBearerToken: () => Promise<string | null>;
@@ -119,6 +126,16 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [deltaAuthAttempted, setDeltaAuthAttempted] = useState(false);
   const [deltaSessionToken, setDeltaSessionToken] = useState<string | null>(null);
   const [cloudBridgeMode, setCloudBridgeMode] = useState<DeltaCloudBridgeMode>('none');
+  const [deltaProfileLoading, setDeltaProfileLoading] = useState(false);
+  const [deltaNotificationPrefs, setDeltaNotificationPrefs] = useState<
+    Pick<DeltaNotificationState, 'notificationsEnabled' | 'emailUpdatesEnabled' | 'notificationPreferences'>
+  >({
+    notificationsEnabled: true,
+    emailUpdatesEnabled: false,
+    notificationPreferences: { ...DEFAULT_NOTIFICATION_PREFERENCES },
+  });
+  const deltaNotificationPrefsRef = useRef(deltaNotificationPrefs);
+  deltaNotificationPrefsRef.current = deltaNotificationPrefs;
   const deltaSessionTokenRef = useRef<string | null>(null);
   const deltaAuthInFlightRef = useRef(false);
   const deltaUserRef = useRef<DeltaVerifiedUser | null>(null);
@@ -170,7 +187,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     async (fbUser: User) => {
       const ref = doc(db, 'users', fbUser.uid);
       let isNewUser = false;
+      let isDeltaVerifiedFb = false;
       try {
+        if (!fbUser.emailVerified) {
+          const tokenRes = await fbUser.getIdTokenResult().catch(() => null);
+          isDeltaVerifiedFb = tokenRes?.claims?.deltaVerified === true;
+        }
+        const canWriteUserDoc = fbUser.emailVerified || isDeltaVerifiedFb;
         const snap = await getDoc(ref);
         if (snap.exists()) {
           const data = snap.data() as UserProfile;
@@ -195,7 +218,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           if (data.language) {
             setLanguage(data.language);
           }
-          if (fbUser.emailVerified) {
+          if (canWriteUserDoc) {
             const updatePayload: Record<string, unknown> = {
               lastActiveAt: serverTimestamp(),
               updatedAt: serverTimestamp(),
@@ -205,9 +228,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             }
             await updateDoc(ref, updatePayload).catch(() => undefined);
           }
-        } else if (fbUser.emailVerified) {
+        } else if (canWriteUserDoc) {
           isNewUser = true;
-          const fallbackName = fbUser.displayName || (fbUser.email ? fbUser.email.split('@')[0] : 'Member');
+          const activeDelta = isDeltaVerifiedFb ? deltaUserRef.current : null;
+          const fallbackName =
+            activeDelta?.username ||
+            fbUser.displayName ||
+            (fbUser.email ? fbUser.email.split('@')[0] : 'Member');
           const defaultUsername = fallbackName
             .toLowerCase()
             .replace(/[^a-z0-9_]/g, '')
@@ -217,7 +244,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             email: clampString(fbUser.email || '', 254),
             displayName: clampString(fallbackName, 100),
             username: clampString(defaultUsername, 60),
-            photoURL: safeUrl(fbUser.photoURL),
+            photoURL: safeUrl(activeDelta?.avatar || fbUser.photoURL),
             theme: theme as ThemeMode,
             language,
             notificationsEnabled: true,
@@ -226,7 +253,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             privacyShowHistory: true,
             vipStatus: 'none' as const,
             vipExpiresAt: '',
-            authProvider: 'google',
+            authProvider: isDeltaVerifiedFb ? 'delta' : 'google',
             lastActiveAt: serverTimestamp(),
             createdAt: serverTimestamp(),
             updatedAt: serverTimestamp(),
@@ -241,7 +268,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         }
         const role = await resolveAdminRole(fbUser);
         setAdminRole(role);
-        await ensureAnalyticsSession(fbUser.uid, isNewUser);
+        if (fbUser.emailVerified) {
+          await ensureAnalyticsSession(fbUser.uid, isNewUser);
+        }
       } catch (err) {
         console.error('Failed syncing user profile:', err);
         const role = await resolveAdminRole(fbUser);
@@ -346,6 +375,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         setDeltaSessionToken(result.sessionToken);
         setCloudBridgeMode(result.cloudBridgeMode);
 
+        // Reset per-account notification prefs cleanly before loading verified account state
+        setDeltaNotificationPrefs({
+          notificationsEnabled: true,
+          emailUpdatesEnabled: false,
+          notificationPreferences: { ...DEFAULT_NOTIFICATION_PREFERENCES },
+        });
+
         // Immediately expose the server-verified user identity
         let enrichedUser: DeltaVerifiedUser = {
           ...result.user,
@@ -354,15 +390,32 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         setDeltaUser(enrichedUser);
         setDeltaAuthState('authenticated');
         setDeltaAuthError(null);
+        setDeltaProfileLoading(true);
 
-        // Enrich profile with official Delta SDK methods:
+        // Enrich profile & load per-user notification state in parallel:
         // 1) window.delta.getDAppAcctInfo() -> balance, uid
-        // 2) window.delta.listAvatarNickname([verifiedDID]) -> real nickname, avatar
+        // 2) window.delta.listAvatarNickname([verifiedDID]) -> real nickname, avatarSrc/avatar
+        // 3) GET /api/delta/notifications/state -> verified per-DID notification preferences
         // Failures never drop or replace the verified identity.
-        const [acctInfo, profileInfo] = await Promise.all([
+        const [acctInfo, profileInfo, notifState] = await Promise.all([
           fetchDeltaAccountInfo(result.dAppIdentToken),
           fetchDeltaProfileByDid(result.user.did),
+          fetchDeltaNotificationState(result.sessionToken),
         ]);
+        setDeltaProfileLoading(false);
+
+        // Guard against stale async result if user switched accounts or logged out
+        if (deltaSessionTokenRef.current !== result.sessionToken) {
+          return;
+        }
+
+        if (notifState) {
+          setDeltaNotificationPrefs({
+            notificationsEnabled: notifState.notificationsEnabled,
+            emailUpdatesEnabled: notifState.emailUpdatesEnabled,
+            notificationPreferences: { ...notifState.notificationPreferences },
+          });
+        }
 
         const nextNickname = profileInfo?.nickname || enrichedUser.username;
         const nextAvatar = safeAvatarUrl(profileInfo?.avatar || enrichedUser.avatar);
@@ -384,11 +437,22 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             ...(nextBalance !== undefined ? { balance: nextBalance } : {}),
           };
           setDeltaUser(enrichedUser);
-          void syncDeltaProfileWithBackend(result.sessionToken, {
+          const synced = await syncDeltaProfileWithBackend(result.sessionToken, {
             nickname: nextNickname,
             avatar: nextAvatar,
             ...(nextBalance !== undefined ? { balance: nextBalance } : {}),
           });
+          if (synced && deltaSessionTokenRef.current === result.sessionToken) {
+            setDeltaUser((prev) =>
+              prev && prev.did === synced.did
+                ? {
+                    ...prev,
+                    ...synced,
+                    avatar: safeAvatarUrl(synced.avatar || prev.avatar),
+                  }
+                : prev
+            );
+          }
         }
 
         // Complete official Firebase Custom Auth bridge automatically if the backend
@@ -476,9 +540,15 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     deltaSessionTokenRef.current = null;
     setDeltaSessionToken(null);
     setCloudBridgeMode('none');
+    setDeltaProfileLoading(false);
     setDeltaUser(null);
     setDeltaAuthState('idle');
     setDeltaAuthError(null);
+    setDeltaNotificationPrefs({
+      notificationsEnabled: true,
+      emailUpdatesEnabled: false,
+      notificationPreferences: { ...DEFAULT_NOTIFICATION_PREFERENCES },
+    });
     if (auth.currentUser) {
       await signOut(auth);
     }
@@ -490,7 +560,86 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     async (patch: ProfilePreferencePatch) => {
       if (patch.theme) setTheme(patch.theme);
       if (patch.language) setLanguage(patch.language);
-      if (!user || !user.emailVerified) return;
+
+      const isNotifPatch =
+        patch.notificationsEnabled !== undefined ||
+        patch.emailUpdatesEnabled !== undefined ||
+        patch.notificationPreferences !== undefined;
+
+      const activeDeltaToken = deltaSessionTokenRef.current;
+      if (isNotifPatch && activeDeltaToken && deltaUserRef.current?.verified) {
+        const currentDelta = deltaNotificationPrefsRef.current;
+        const mergedDeltaPrefs: NotificationCategoryPreferences = patch.notificationPreferences
+          ? {
+              newMovies: Boolean(
+                patch.notificationPreferences.newMovies ?? currentDelta.notificationPreferences.newMovies
+              ),
+              newSeries: Boolean(
+                patch.notificationPreferences.newSeries ?? currentDelta.notificationPreferences.newSeries
+              ),
+              newSeasons: Boolean(
+                patch.notificationPreferences.newSeasons ?? currentDelta.notificationPreferences.newSeasons
+              ),
+              newEpisodes: Boolean(
+                patch.notificationPreferences.newEpisodes ?? currentDelta.notificationPreferences.newEpisodes
+              ),
+              newVideos: Boolean(
+                patch.notificationPreferences.newVideos ?? currentDelta.notificationPreferences.newVideos
+              ),
+              newNews: Boolean(
+                patch.notificationPreferences.newNews ?? currentDelta.notificationPreferences.newNews
+              ),
+            }
+          : currentDelta.notificationPreferences;
+        const nextDeltaState = {
+          notificationsEnabled:
+            patch.notificationsEnabled !== undefined
+              ? Boolean(patch.notificationsEnabled)
+              : currentDelta.notificationsEnabled,
+          emailUpdatesEnabled:
+            patch.emailUpdatesEnabled !== undefined
+              ? Boolean(patch.emailUpdatesEnabled)
+              : currentDelta.emailUpdatesEnabled,
+          notificationPreferences: mergedDeltaPrefs,
+        };
+        deltaNotificationPrefsRef.current = nextDeltaState;
+        setDeltaNotificationPrefs(nextDeltaState);
+
+        try {
+          const saved = await updateDeltaNotificationPreferences(activeDeltaToken, {
+            ...(patch.notificationsEnabled !== undefined
+              ? { notificationsEnabled: Boolean(patch.notificationsEnabled) }
+              : {}),
+            ...(patch.emailUpdatesEnabled !== undefined
+              ? { emailUpdatesEnabled: Boolean(patch.emailUpdatesEnabled) }
+              : {}),
+            ...(patch.notificationPreferences !== undefined
+              ? { notificationPreferences: mergedDeltaPrefs }
+              : {}),
+          });
+          if (deltaSessionTokenRef.current === activeDeltaToken) {
+            const confirmed = {
+              notificationsEnabled: saved.notificationsEnabled,
+              emailUpdatesEnabled: saved.emailUpdatesEnabled,
+              notificationPreferences: { ...saved.notificationPreferences },
+            };
+            deltaNotificationPrefsRef.current = confirmed;
+            setDeltaNotificationPrefs(confirmed);
+          }
+        } catch (err) {
+          deltaNotificationPrefsRef.current = currentDelta;
+          setDeltaNotificationPrefs(currentDelta);
+          throw err;
+        }
+      }
+
+      if (!user) return;
+      let isDeltaVerifiedFb = false;
+      if (!user.emailVerified) {
+        const tokenRes = await user.getIdTokenResult().catch(() => null);
+        isDeltaVerifiedFb = tokenRes?.claims?.deltaVerified === true;
+      }
+      if (!user.emailVerified && !isDeltaVerifiedFb) return;
 
       const path = `users/${user.uid}`;
       try {
@@ -586,6 +735,18 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const isCloudSessionReady = Boolean(
     user || (isDeltaEnv && deltaUser?.verified && deltaSessionToken)
   );
+  const usingDeltaNotifState = Boolean(isDeltaEnv && deltaUser?.verified && deltaSessionToken && !profile);
+  const effectiveNotificationsEnabled = usingDeltaNotifState
+    ? deltaNotificationPrefs.notificationsEnabled
+    : profile?.notificationsEnabled ?? deltaNotificationPrefs.notificationsEnabled;
+  const effectiveEmailUpdatesEnabled = usingDeltaNotifState
+    ? deltaNotificationPrefs.emailUpdatesEnabled
+    : profile?.emailUpdatesEnabled ?? deltaNotificationPrefs.emailUpdatesEnabled;
+  const effectiveNotificationPreferences = usingDeltaNotifState
+    ? deltaNotificationPrefs.notificationPreferences
+    : profile
+      ? resolveNotificationPreferences(profile)
+      : deltaNotificationPrefs.notificationPreferences;
 
   const value = useMemo<AuthContextValue>(
     () => ({
@@ -612,6 +773,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       effectiveAvatarUrl,
       effectiveUserId,
       effectiveLikeOwnerId,
+      effectiveNotificationsEnabled,
+      effectiveEmailUpdatesEnabled,
+      effectiveNotificationPreferences,
+      deltaProfileLoading,
       startDeltaAuth,
       getDeltaSessionToken,
       getAdminBearerToken,
@@ -627,15 +792,19 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       deltaAuthAttempted,
       deltaAuthError,
       deltaAuthState,
+      deltaProfileLoading,
       deltaSessionToken,
       deltaUser,
       effectiveAdminRole,
       effectiveAvatarUrl,
       effectiveDisplayName,
+      effectiveEmailUpdatesEnabled,
       effectiveIsAnalyticsAdmin,
       effectiveIsContentAdmin,
       effectiveIsSuperAdmin,
       effectiveLikeOwnerId,
+      effectiveNotificationPreferences,
+      effectiveNotificationsEnabled,
       effectiveUserId,
       getAdminBearerToken,
       getDeltaSessionToken,

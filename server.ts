@@ -185,6 +185,34 @@ interface DeltaCloudLike {
   createdAtIso: string;
 }
 
+interface DeltaNotificationCategoryPrefs {
+  newMovies: boolean;
+  newSeries: boolean;
+  newSeasons: boolean;
+  newEpisodes: boolean;
+  newVideos: boolean;
+  newNews: boolean;
+}
+
+interface DeltaCloudNotificationState {
+  did: string;
+  notificationsEnabled: boolean;
+  emailUpdatesEnabled: boolean;
+  notificationPreferences: DeltaNotificationCategoryPrefs;
+  readIds: string[];
+  deletedIds: string[];
+  updatedAtIso: string;
+}
+
+const DEFAULT_DELTA_NOTIF_PREFS: DeltaNotificationCategoryPrefs = {
+  newMovies: true,
+  newSeries: true,
+  newSeasons: true,
+  newEpisodes: true,
+  newVideos: true,
+  newNews: true,
+};
+
 interface FirebaseServiceAccount {
   client_email: string;
   private_key: string;
@@ -353,14 +381,52 @@ async function resolveAuthoritativeAccountCanister(did: string): Promise<string 
   return null;
 }
 
+const MAX_SERVER_AVATAR_DATA_URI_LENGTH = 350000;
+
+function detectServerRasterMimeFromBase64(b64: string): string | null {
+  if (b64.startsWith('iVBORw0KGgo')) return 'image/png';
+  if (b64.startsWith('/9j/')) return 'image/jpeg';
+  if (b64.startsWith('R0lGOD')) return 'image/gif';
+  if (b64.startsWith('UklGR')) return 'image/webp';
+  return null;
+}
+
 function sanitizeAvatarUrl(raw: string): string {
   const trimmed = (raw || '').trim();
   if (!trimmed) return '';
-  if (trimmed.startsWith('https://') || trimmed.startsWith('http://') || trimmed.startsWith('./')) {
+  if (trimmed.startsWith('https://') || trimmed.startsWith('http://')) {
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+        return parsed.toString().slice(0, 1024);
+      }
+    } catch {
+      return '';
+    }
+    return '';
+  }
+  if (trimmed.startsWith('./') && !trimmed.includes('..') && !/^data:|^javascript:|^vbscript:/i.test(trimmed)) {
     return trimmed.slice(0, 1024);
   }
-  if (/^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=\s]+$/i.test(trimmed)) {
-    return trimmed.replace(/\s+/g, '').slice(0, 65536);
+  const dataUriMatch = trimmed.match(/^data:image\/(png|jpeg|jpg|webp|gif|avif|bmp|x-icon);base64,([A-Za-z0-9+/=\s]+)$/i);
+  if (dataUriMatch) {
+    const mime = dataUriMatch[1].toLowerCase() === 'jpg' ? 'jpeg' : dataUriMatch[1].toLowerCase();
+    const cleanedB64 = dataUriMatch[2].replace(/\s+/g, '');
+    const normalized = `data:image/${mime};base64,${cleanedB64}`;
+    // Reject oversized data URIs instead of truncating mid-stream (which breaks image decoding)
+    return normalized.length <= MAX_SERVER_AVATAR_DATA_URI_LENGTH ? normalized : '';
+  }
+  const compact = trimmed.replace(/\s+/g, '');
+  if (
+    compact.length >= 24 &&
+    compact.length <= MAX_SERVER_AVATAR_DATA_URI_LENGTH &&
+    /^[A-Za-z0-9+/=]+$/.test(compact)
+  ) {
+    const detectedMime = detectServerRasterMimeFromBase64(compact);
+    if (detectedMime) {
+      const normalized = `data:${detectedMime};base64,${compact}`;
+      return normalized.length <= MAX_SERVER_AVATAR_DATA_URI_LENGTH ? normalized : '';
+    }
   }
   return '';
 }
@@ -443,6 +509,7 @@ const DELTA_INTERACTIONS_FILE = (
 
 const deltaCommentsById = new Map<string, DeltaCloudComment>();
 const deltaLikesByKey = new Map<string, DeltaCloudLike>();
+const deltaNotificationsByDid = new Map<string, DeltaCloudNotificationState>();
 
 const VALID_COMMENT_CONTENT_TYPES = new Set<DeltaCommentContentType>([
   'movie',
@@ -464,12 +531,68 @@ function isSafeInteractionId(id: string): boolean {
   return /^[a-zA-Z0-9_-]{1,128}$/.test(id);
 }
 
+function sanitizeNotificationPrefs(raw: unknown, base?: DeltaNotificationCategoryPrefs): DeltaNotificationCategoryPrefs {
+  const fallback = base || DEFAULT_DELTA_NOTIF_PREFS;
+  if (!raw || typeof raw !== 'object') {
+    return { ...fallback };
+  }
+  const r = raw as Record<string, unknown>;
+  return {
+    newMovies: typeof r.newMovies === 'boolean' ? r.newMovies : fallback.newMovies,
+    newSeries: typeof r.newSeries === 'boolean' ? r.newSeries : fallback.newSeries,
+    newSeasons: typeof r.newSeasons === 'boolean' ? r.newSeasons : fallback.newSeasons,
+    newEpisodes: typeof r.newEpisodes === 'boolean' ? r.newEpisodes : fallback.newEpisodes,
+    newVideos: typeof r.newVideos === 'boolean' ? r.newVideos : fallback.newVideos,
+    newNews: typeof r.newNews === 'boolean' ? r.newNews : fallback.newNews,
+  };
+}
+
+function sanitizeNotificationIdList(raw: unknown, maxCount = 500): string[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const clean = item.trim();
+    if (!isSafeInteractionId(clean) || seen.has(clean)) continue;
+    seen.add(clean);
+    out.push(clean);
+    if (out.length >= maxCount) break;
+  }
+  return out;
+}
+
+function getOrDefaultNotificationState(did: string): DeltaCloudNotificationState {
+  const existing = deltaNotificationsByDid.get(did);
+  if (existing) {
+    return {
+      ...existing,
+      notificationPreferences: { ...existing.notificationPreferences },
+      readIds: [...existing.readIds],
+      deletedIds: [...existing.deletedIds],
+    };
+  }
+  return {
+    did,
+    notificationsEnabled: true,
+    emailUpdatesEnabled: false,
+    notificationPreferences: { ...DEFAULT_DELTA_NOTIF_PREFS },
+    readIds: [],
+    deletedIds: [],
+    updatedAtIso: new Date().toISOString(),
+  };
+}
+
 function loadDeltaInteractionsFromDisk(): void {
   if (!DELTA_INTERACTIONS_FILE) return;
   try {
     if (!fs.existsSync(DELTA_INTERACTIONS_FILE)) return;
     const raw = fs.readFileSync(DELTA_INTERACTIONS_FILE, 'utf8');
-    const parsed = JSON.parse(raw) as { comments?: unknown; likes?: unknown };
+    const parsed = JSON.parse(raw) as {
+      comments?: unknown;
+      likes?: unknown;
+      notifications?: unknown;
+    };
     if (Array.isArray(parsed.comments)) {
       for (const item of parsed.comments) {
         if (
@@ -522,6 +645,22 @@ function loadDeltaInteractionsFromDisk(): void {
         }
       }
     }
+    if (Array.isArray(parsed.notifications)) {
+      for (const item of parsed.notifications) {
+        if (item && typeof item.did === 'string' && item.did.trim()) {
+          const did = item.did.trim().slice(0, 128);
+          deltaNotificationsByDid.set(did, {
+            did,
+            notificationsEnabled: item.notificationsEnabled !== false,
+            emailUpdatesEnabled: Boolean(item.emailUpdatesEnabled),
+            notificationPreferences: sanitizeNotificationPrefs(item.notificationPreferences),
+            readIds: sanitizeNotificationIdList(item.readIds),
+            deletedIds: sanitizeNotificationIdList(item.deletedIds),
+            updatedAtIso: typeof item.updatedAtIso === 'string' ? item.updatedAtIso : new Date().toISOString(),
+          });
+        }
+      }
+    }
   } catch (err) {
     console.error('Failed to load Delta interactions:', err instanceof Error ? err.message : String(err));
   }
@@ -541,6 +680,7 @@ function saveDeltaInteractionsToDisk(): void {
         {
           comments: Array.from(deltaCommentsById.values()),
           likes: Array.from(deltaLikesByKey.values()),
+          notifications: Array.from(deltaNotificationsByDid.values()),
         },
         null,
         2
@@ -1478,6 +1618,149 @@ function handleToggleDeltaLike(req: Request, res: Response): void {
   res.json({ liked, likeKey, totalDeltaLikes });
 }
 
+function requireVerifiedDeltaSession(req: Request, res: Response): DeltaSessionPayload | null {
+  const token = extractBearerToken(req);
+  if (!token) {
+    res.status(401).json({ error: 'Verified Delta session required.' });
+    return null;
+  }
+  const session = verifyDeltaSession(token);
+  if (!session) {
+    res.status(401).json({ error: 'Invalid or expired Delta session. Please sign in again.' });
+    return null;
+  }
+  return session;
+}
+
+function formatNotificationStateResponse(state: DeltaCloudNotificationState) {
+  return {
+    notificationsEnabled: state.notificationsEnabled,
+    emailUpdatesEnabled: state.emailUpdatesEnabled,
+    notificationPreferences: { ...state.notificationPreferences },
+    readIds: [...state.readIds],
+    deletedIds: [...state.deletedIds],
+  };
+}
+
+function handleGetDeltaNotificationState(req: Request, res: Response): void {
+  const session = requireVerifiedDeltaSession(req, res);
+  if (!session) return;
+  const state = getOrDefaultNotificationState(session.did);
+  res.json(formatNotificationStateResponse(state));
+}
+
+function handleUpdateDeltaNotificationPreferences(req: Request, res: Response): void {
+  const session = requireVerifiedDeltaSession(req, res);
+  if (!session) return;
+  const body = (req.body || {}) as {
+    notificationsEnabled?: unknown;
+    emailUpdatesEnabled?: unknown;
+    notificationPreferences?: unknown;
+  };
+  const current = getOrDefaultNotificationState(session.did);
+  const next: DeltaCloudNotificationState = {
+    ...current,
+    did: session.did,
+    notificationsEnabled:
+      typeof body.notificationsEnabled === 'boolean'
+        ? body.notificationsEnabled
+        : current.notificationsEnabled,
+    emailUpdatesEnabled:
+      typeof body.emailUpdatesEnabled === 'boolean'
+        ? body.emailUpdatesEnabled
+        : current.emailUpdatesEnabled,
+    notificationPreferences: sanitizeNotificationPrefs(
+      body.notificationPreferences,
+      current.notificationPreferences
+    ),
+    updatedAtIso: new Date().toISOString(),
+  };
+  deltaNotificationsByDid.set(session.did, next);
+  saveDeltaInteractionsToDisk();
+  res.json(formatNotificationStateResponse(next));
+}
+
+function handleMarkDeltaNotificationsRead(req: Request, res: Response): void {
+  const session = requireVerifiedDeltaSession(req, res);
+  if (!session) return;
+  const body = (req.body || {}) as { ids?: unknown };
+  const incomingIds = sanitizeNotificationIdList(body.ids, 300);
+  if (incomingIds.length === 0) {
+    res.status(400).json({ error: 'Valid notification IDs are required.' });
+    return;
+  }
+  const current = getOrDefaultNotificationState(session.did);
+  const merged = Array.from(new Set([...current.readIds, ...incomingIds])).slice(-500);
+  const next: DeltaCloudNotificationState = {
+    ...current,
+    did: session.did,
+    readIds: merged,
+    updatedAtIso: new Date().toISOString(),
+  };
+  deltaNotificationsByDid.set(session.did, next);
+  saveDeltaInteractionsToDisk();
+  res.json({ ok: true, readIds: [...next.readIds] });
+}
+
+function handleDeleteDeltaNotification(req: Request, res: Response): void {
+  const session = requireVerifiedDeltaSession(req, res);
+  if (!session) return;
+  const notifId = String(req.params.id || '').trim();
+  if (!isSafeInteractionId(notifId)) {
+    res.status(400).json({ error: 'Invalid notification identifier.' });
+    return;
+  }
+  const current = getOrDefaultNotificationState(session.did);
+  const merged = Array.from(new Set([...current.deletedIds, notifId])).slice(-500);
+  const next: DeltaCloudNotificationState = {
+    ...current,
+    did: session.did,
+    deletedIds: merged,
+    updatedAtIso: new Date().toISOString(),
+  };
+  deltaNotificationsByDid.set(session.did, next);
+  saveDeltaInteractionsToDisk();
+  res.json({ ok: true, deletedId: notifId, deletedIds: [...next.deletedIds] });
+}
+
+function handleRestoreDeltaNotification(req: Request, res: Response): void {
+  const session = requireVerifiedDeltaSession(req, res);
+  if (!session) return;
+  const notifId = String(req.params.id || '').trim();
+  if (!isSafeInteractionId(notifId)) {
+    res.status(400).json({ error: 'Invalid notification identifier.' });
+    return;
+  }
+  const current = getOrDefaultNotificationState(session.did);
+  const next: DeltaCloudNotificationState = {
+    ...current,
+    did: session.did,
+    deletedIds: current.deletedIds.filter((id) => id !== notifId),
+    updatedAtIso: new Date().toISOString(),
+  };
+  deltaNotificationsByDid.set(session.did, next);
+  saveDeltaInteractionsToDisk();
+  res.json({ ok: true, restoredId: notifId, deletedIds: [...next.deletedIds] });
+}
+
+function handleClearAllDeltaNotifications(req: Request, res: Response): void {
+  const session = requireVerifiedDeltaSession(req, res);
+  if (!session) return;
+  const body = (req.body || {}) as { ids?: unknown };
+  const incomingIds = sanitizeNotificationIdList(body.ids, 500);
+  const current = getOrDefaultNotificationState(session.did);
+  const merged = Array.from(new Set([...current.deletedIds, ...incomingIds])).slice(-500);
+  const next: DeltaCloudNotificationState = {
+    ...current,
+    did: session.did,
+    deletedIds: merged,
+    updatedAtIso: new Date().toISOString(),
+  };
+  deltaNotificationsByDid.set(session.did, next);
+  saveDeltaInteractionsToDisk();
+  res.json({ ok: true, deletedIds: [...next.deletedIds] });
+}
+
 async function handleAdminDeltaUsers(req: Request, res: Response): Promise<void> {
   const token = extractBearerToken(req);
   if (!token) {
@@ -2194,6 +2477,30 @@ async function startServer(): Promise<void> {
 
   app.post('/api/delta/likes/toggle', (req, res) => {
     handleToggleDeltaLike(req, res);
+  });
+
+  app.get('/api/delta/notifications/state', (req, res) => {
+    handleGetDeltaNotificationState(req, res);
+  });
+
+  app.post('/api/delta/notifications/preferences', (req, res) => {
+    handleUpdateDeltaNotificationPreferences(req, res);
+  });
+
+  app.post('/api/delta/notifications/read', (req, res) => {
+    handleMarkDeltaNotificationsRead(req, res);
+  });
+
+  app.post('/api/delta/notifications/clear', (req, res) => {
+    handleClearAllDeltaNotifications(req, res);
+  });
+
+  app.post('/api/delta/notifications/:id/restore', (req, res) => {
+    handleRestoreDeltaNotification(req, res);
+  });
+
+  app.delete('/api/delta/notifications/:id', (req, res) => {
+    handleDeleteDeltaNotification(req, res);
   });
 
   app.get('/api/admin/delta-users', (req, res) => {

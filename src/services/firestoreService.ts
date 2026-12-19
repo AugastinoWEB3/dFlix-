@@ -83,6 +83,18 @@ function requireUid(): string {
   return uid;
 }
 
+async function isVerifiedFirebaseSession(): Promise<boolean> {
+  const current = auth.currentUser;
+  if (!current) return false;
+  if (current.emailVerified) return true;
+  try {
+    const tokenResult = await current.getIdTokenResult();
+    return tokenResult.claims?.deltaVerified === true && typeof tokenResult.claims?.deltaDid === 'string';
+  } catch {
+    return false;
+  }
+}
+
 // -----------------------------------------------------------------------------
 // MOVIES
 // -----------------------------------------------------------------------------
@@ -1317,7 +1329,7 @@ export async function createComment(input: {
       parentId: clampString(input.parentId || '', 128),
       userId: uid,
       authorName: clampString(input.authorName || 'dFlix+ Member', 100),
-      authorPhotoUrl: safeAvatarUrl(input.authorPhotoUrl),
+      authorPhotoUrl: safeAvatarUrl(input.authorPhotoUrl, 65536),
       ...(input.authorDid ? { authorDid: clampString(input.authorDid, 128) } : {}),
       ...(input.authorUid ? { authorUid: clampString(input.authorUid, 64) } : {}),
       body: clampString(input.body, 2000),
@@ -1454,7 +1466,7 @@ export async function fetchReadNotificationIds(uid: string): Promise<Set<string>
 
 export async function markNotificationRead(notificationId: string): Promise<void> {
   const uid = auth.currentUser?.uid;
-  if (!uid || !auth.currentUser?.emailVerified) return;
+  if (!uid || !(await isVerifiedFirebaseSession())) return;
   const path = `users/${uid}/notificationReads/${notificationId}`;
   try {
     const ref = doc(db, `users/${uid}/notificationReads`, notificationId);
@@ -1500,7 +1512,7 @@ export function subscribeDeletedNotificationIds(
 
 export async function markNotificationDeleted(notificationId: string): Promise<void> {
   const uid = requireUid();
-  if (!auth.currentUser?.emailVerified) {
+  if (!(await isVerifiedFirebaseSession())) {
     throw new Error('Verified account required to delete notifications.');
   }
   const cleanId = notificationId.trim();
@@ -1522,9 +1534,38 @@ export async function markNotificationDeleted(notificationId: string): Promise<v
   }
 }
 
+export async function markNotificationsDeletedBatch(notificationIds: string[]): Promise<void> {
+  const uid = requireUid();
+  if (!(await isVerifiedFirebaseSession())) {
+    throw new Error('Verified account required to clear notifications.');
+  }
+  const cleanIds = Array.from(
+    new Set(
+      notificationIds
+        .map((id) => id.trim())
+        .filter((id) => Boolean(id) && id.length <= 128 && /^[a-zA-Z0-9_-]+$/.test(id))
+    )
+  ).slice(0, 300);
+  if (cleanIds.length === 0) return;
+  const path = `users/${uid}/notificationDeletions`;
+  try {
+    const batch = writeBatch(db);
+    cleanIds.forEach((cleanId) => {
+      batch.set(doc(db, path, cleanId), {
+        userId: uid,
+        notificationId: cleanId,
+        deletedAt: serverTimestamp(),
+      });
+    });
+    await batch.commit();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, path);
+  }
+}
+
 export async function restoreDeletedNotification(notificationId: string): Promise<void> {
   const uid = requireUid();
-  if (!auth.currentUser?.emailVerified) {
+  if (!(await isVerifiedFirebaseSession())) {
     throw new Error('Verified account required to restore notifications.');
   }
   const cleanId = notificationId.trim();

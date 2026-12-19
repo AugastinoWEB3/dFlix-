@@ -1,11 +1,13 @@
-import { safeAvatarUrl } from '../lib/sanitize';
+import { normalizeDeltaAvatar, safeAvatarUrl } from '../lib/sanitize';
 import type {
   CommentItem,
   DeltaAuthRecord,
   DeltaAuthTokenResult,
   DeltaCloudBridgeMode,
   DeltaIdentityToken,
+  DeltaNotificationState,
   DeltaVerifiedUser,
+  NotificationCategoryPreferences,
 } from '../types';
 
 declare global {
@@ -183,35 +185,86 @@ export async function fetchDeltaAccountInfo(
 }
 
 /**
+ * Parses the response of `window.delta.listAvatarNickname([did])`.
+ * Handles the documented array response as well as JSON-stringified or wrapped `{ list/data/ok }` forms.
+ */
+function unwrapAvatarNicknameList(raw: unknown): unknown[] {
+  if (Array.isArray(raw)) return raw;
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (trimmed.startsWith('[') || trimmed.startsWith('{')) {
+      try {
+        return unwrapAvatarNicknameList(JSON.parse(trimmed));
+      } catch {
+        return [];
+      }
+    }
+    return [];
+  }
+  if (raw && typeof raw === 'object') {
+    const rec = raw as Record<string, unknown>;
+    if (Array.isArray(rec.data)) return rec.data;
+    if (Array.isArray(rec.list)) return rec.list;
+    if (Array.isArray(rec.result)) return rec.result;
+    if (Array.isArray(rec.ok)) return rec.ok;
+    if (typeof rec.did === 'string') return [rec];
+  }
+  return [];
+}
+
+/**
  * Calls the official Delta SDK `window.delta.listAvatarNickname([did])` to retrieve
- * the user's real Delta nickname and avatar. Strictly matches `entry.did === did` so
- * another user's profile can never be attached to the verified session.
+ * the user's real Delta nickname and avatar.
+ * Official Delta Mobile App JS interface returns `{ did, nickname, avatarSrc }`, while
+ * `api-docs` README documents `{ did, nickname, avatar }` — support both field names.
+ * Strictly matches `entry.did === did` so another user's profile can never bleed across accounts.
  */
 export async function fetchDeltaProfileByDid(
-  did: string
+  did: string,
+  maxAttempts = 2
 ): Promise<{ did: string; nickname?: string; avatar?: string } | null> {
   const cleanDid = (did || '').trim();
   if (!cleanDid || typeof window === 'undefined' || typeof window.delta?.listAvatarNickname !== 'function') {
     return null;
   }
-  try {
-    const raw = await window.delta.listAvatarNickname([cleanDid]);
-    if (!Array.isArray(raw)) return null;
-    const match = raw.find(
-      (entry): entry is Record<string, unknown> =>
-        Boolean(entry && typeof entry === 'object' && String((entry as Record<string, unknown>).did || '').trim() === cleanDid)
-    );
-    if (!match) return null;
-    const nickname = typeof match.nickname === 'string' ? match.nickname.trim().slice(0, 80) : undefined;
-    const avatar = typeof match.avatar === 'string' ? safeAvatarUrl(match.avatar) : undefined;
-    return {
-      did: cleanDid,
-      ...(nickname ? { nickname } : {}),
-      ...(avatar ? { avatar } : {}),
-    };
-  } catch {
-    return null;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    try {
+      const raw = await window.delta.listAvatarNickname([cleanDid]);
+      const list = unwrapAvatarNicknameList(raw);
+      const match = list.find(
+        (entry): entry is Record<string, unknown> =>
+          Boolean(
+            entry &&
+              typeof entry === 'object' &&
+              String((entry as Record<string, unknown>).did || '').trim() === cleanDid
+          )
+      );
+      if (match) {
+        const nickname = typeof match.nickname === 'string' ? match.nickname.trim().slice(0, 80) : undefined;
+        // Official Delta mobile app JS bridge uses `avatarSrc`; api-docs README lists `avatar`.
+        const rawAvatarCandidate =
+          match.avatarSrc !== undefined && match.avatarSrc !== null && match.avatarSrc !== ''
+            ? match.avatarSrc
+            : match.avatar;
+        const avatar = normalizeDeltaAvatar(rawAvatarCandidate);
+        if (avatar || nickname) {
+          return {
+            did: cleanDid,
+            ...(nickname ? { nickname } : {}),
+            ...(avatar ? { avatar } : {}),
+          };
+        }
+      }
+      if (attempt < maxAttempts - 1) {
+        await new Promise((resolve) => setTimeout(resolve, 350));
+      }
+    } catch {
+      if (attempt < maxAttempts - 1) {
+        await new Promise((resolve) => setTimeout(resolve, 350));
+      }
+    }
   }
+  return null;
 }
 
 export type VerifyDeltaTokenResult =
@@ -584,4 +637,163 @@ export async function fetchDeltaUsersForAdmin(bearerToken: string): Promise<Delt
   }
 
   return Array.isArray(payload.records) ? payload.records : [];
+}
+
+/**
+ * Loads notification preferences, read IDs, and deleted IDs strictly for the
+ * authenticated Delta bearer session owner.
+ */
+export async function fetchDeltaNotificationState(
+  sessionToken: string
+): Promise<DeltaNotificationState | null> {
+  if (!sessionToken) return null;
+  const apiBase = resolveBackendApiBaseUrl();
+  try {
+    const response = await fetch(`${apiBase}/api/delta/notifications/state`, {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${sessionToken}` },
+    });
+    if (!response.ok) return null;
+    const payload = (await response.json()) as Partial<DeltaNotificationState>;
+    const rawPrefs = payload.notificationPreferences;
+    return {
+      notificationsEnabled: payload.notificationsEnabled !== false,
+      emailUpdatesEnabled: Boolean(payload.emailUpdatesEnabled),
+      notificationPreferences: {
+        newMovies: rawPrefs?.newMovies !== false,
+        newSeries: rawPrefs?.newSeries !== false,
+        newSeasons: rawPrefs?.newSeasons !== false,
+        newEpisodes: rawPrefs?.newEpisodes !== false,
+        newVideos: rawPrefs?.newVideos !== false,
+        newNews: rawPrefs?.newNews !== false,
+      },
+      readIds: Array.isArray(payload.readIds)
+        ? payload.readIds.filter((id): id is string => typeof id === 'string')
+        : [],
+      deletedIds: Array.isArray(payload.deletedIds)
+        ? payload.deletedIds.filter((id): id is string => typeof id === 'string')
+        : [],
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function updateDeltaNotificationPreferences(
+  sessionToken: string,
+  patch: {
+    notificationsEnabled?: boolean;
+    emailUpdatesEnabled?: boolean;
+    notificationPreferences?: Partial<NotificationCategoryPreferences>;
+  }
+): Promise<DeltaNotificationState> {
+  const apiBase = resolveBackendApiBaseUrl();
+  const response = await fetch(`${apiBase}/api/delta/notifications/preferences`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${sessionToken}`,
+    },
+    body: JSON.stringify(patch),
+  });
+  const payload = (await response.json().catch(() => ({}))) as Partial<DeltaNotificationState> & {
+    error?: string;
+  };
+  if (!response.ok) {
+    throw new Error(payload.error || 'Unable to save notification preferences.');
+  }
+  const rawPrefs = payload.notificationPreferences;
+  return {
+    notificationsEnabled: payload.notificationsEnabled !== false,
+    emailUpdatesEnabled: Boolean(payload.emailUpdatesEnabled),
+    notificationPreferences: {
+      newMovies: rawPrefs?.newMovies !== false,
+      newSeries: rawPrefs?.newSeries !== false,
+      newSeasons: rawPrefs?.newSeasons !== false,
+      newEpisodes: rawPrefs?.newEpisodes !== false,
+      newVideos: rawPrefs?.newVideos !== false,
+      newNews: rawPrefs?.newNews !== false,
+    },
+    readIds: Array.isArray(payload.readIds)
+      ? payload.readIds.filter((id): id is string => typeof id === 'string')
+      : [],
+    deletedIds: Array.isArray(payload.deletedIds)
+      ? payload.deletedIds.filter((id): id is string => typeof id === 'string')
+      : [],
+  };
+}
+
+export async function markDeltaNotificationsRead(
+  sessionToken: string,
+  ids: string[]
+): Promise<void> {
+  if (!sessionToken || ids.length === 0) return;
+  const apiBase = resolveBackendApiBaseUrl();
+  await fetch(`${apiBase}/api/delta/notifications/read`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${sessionToken}`,
+    },
+    body: JSON.stringify({ ids }),
+  });
+}
+
+export async function deleteDeltaNotification(
+  sessionToken: string,
+  notificationId: string
+): Promise<void> {
+  const apiBase = resolveBackendApiBaseUrl();
+  const response = await fetch(
+    `${apiBase}/api/delta/notifications/${encodeURIComponent(notificationId)}`,
+    {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${sessionToken}` },
+    }
+  );
+  if (!response.ok) {
+    const payload = (await response.json().catch(() => ({}))) as { error?: string };
+    throw new Error(payload.error || 'Unable to delete notification.');
+  }
+}
+
+export async function restoreDeltaNotification(
+  sessionToken: string,
+  notificationId: string
+): Promise<void> {
+  const apiBase = resolveBackendApiBaseUrl();
+  const response = await fetch(
+    `${apiBase}/api/delta/notifications/${encodeURIComponent(notificationId)}/restore`,
+    {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${sessionToken}` },
+    }
+  );
+  if (!response.ok) {
+    const payload = (await response.json().catch(() => ({}))) as { error?: string };
+    throw new Error(payload.error || 'Unable to restore notification.');
+  }
+}
+
+export async function clearAllDeltaNotifications(
+  sessionToken: string,
+  ids: string[]
+): Promise<string[]> {
+  const apiBase = resolveBackendApiBaseUrl();
+  const response = await fetch(`${apiBase}/api/delta/notifications/clear`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${sessionToken}`,
+    },
+    body: JSON.stringify({ ids }),
+  });
+  const payload = (await response.json().catch(() => ({}))) as {
+    deletedIds?: string[];
+    error?: string;
+  };
+  if (!response.ok) {
+    throw new Error(payload.error || 'Unable to clear notifications.');
+  }
+  return Array.isArray(payload.deletedIds) ? payload.deletedIds : ids;
 }

@@ -509,3 +509,11 @@ export interface DeltaAuthRecord {
   lastAuthenticatedAt: string;
   authCount: number;
 }
+
+export interface DeltaNotificationState {
+  notificationsEnabled: boolean;
+  emailUpdatesEnabled: boolean;
+  notificationPreferences: NotificationCategoryPreferences;
+  readIds: string[];
+  deletedIds: string[];
+}

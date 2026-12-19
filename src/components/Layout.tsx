@@ -17,6 +17,7 @@ import {
   User as UserIcon,
 } from 'lucide-react';
 import { BrandLogo } from './BrandLogo';
+import { AvatarImage } from './AvatarImage';
 import { useAuth } from '../context/AuthContext';
 import { useI18n } from '../i18n/i18nContext';
 import type { AppRoute } from '../types';
@@ -188,18 +189,13 @@ export const Layout: React.FC<LayoutProps> = ({
                   aria-label={t('nav.profile')}
                   className="flex items-center gap-2 p-1 rounded-lg hover:bg-black/5 dark:hover:bg-white/10 transition-colors shrink-0"
                 >
-                  {headerAvatarUrl ? (
-                    <img
-                      src={headerAvatarUrl}
-                      alt={effectiveDisplayName}
-                      referrerPolicy="no-referrer"
-                      className="w-8 h-8 rounded-full object-cover border border-[#FF7A00]/60"
-                    />
-                  ) : (
-                    <span className="w-8 h-8 rounded-full bg-[#123D2A] dark:bg-[#202020] text-white text-xs font-semibold flex items-center justify-center border border-[#FF7A00]/60">
-                      {(effectiveDisplayName || user?.email || 'U').charAt(0).toUpperCase()}
-                    </span>
-                  )}
+                  <AvatarImage
+                    src={headerAvatarUrl}
+                    alt={effectiveDisplayName}
+                    fallbackText={effectiveDisplayName || user?.email || 'U'}
+                    className="w-8 h-8 rounded-full object-cover border border-[#FF7A00]/60"
+                    fallbackClassName="w-8 h-8 rounded-full bg-[#123D2A] dark:bg-[#202020] text-white text-xs font-semibold flex items-center justify-center border border-[#FF7A00]/60"
+                  />
                 </button>
 
                 {userMenuOpen && (

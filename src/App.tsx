@@ -8,7 +8,7 @@ import { CheckCircle2, RotateCcw, X } from 'lucide-react';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { ThemeProvider } from './context/ThemeContext';
 import { I18nProvider, useI18n } from './i18n/i18nContext';
-import { AuthProvider, resolveNotificationPreferences, useAuth } from './context/AuthContext';
+import { AuthProvider, useAuth } from './context/AuthContext';
 import { Layout } from './components/Layout';
 import { BrandLogo } from './components/BrandLogo';
 import { AuthModal } from './components/AuthModal';
@@ -37,6 +37,8 @@ import {
   fetchVipPlans,
   fetchWatchHistory,
   markNotificationDeleted,
+  markNotificationRead,
+  markNotificationsDeletedBatch,
   recordPageView,
   removeFromMyList,
   restoreDeletedNotification,
@@ -47,8 +49,13 @@ import {
 } from './services/firestoreService';
 import { seedStarterCatalog } from './services/seedService';
 import {
+  clearAllDeltaNotifications,
+  deleteDeltaNotification,
   fetchDeltaCloudLikeCounts,
   fetchDeltaCloudLikedKeys,
+  fetchDeltaNotificationState,
+  markDeltaNotificationsRead,
+  restoreDeltaNotification,
 } from './services/deltaAuthService';
 import { initialConnectionPromise, testConnection } from './lib/firebase';
 import { isValidFirestoreId } from './lib/sanitize';
@@ -178,7 +185,6 @@ function parseHashToRoute(hash: string): AppRoute {
 const AppShell: React.FC = () => {
   const {
     user,
-    profile,
     authReady,
     isContentAdmin,
     isSuperAdmin,
@@ -187,7 +193,10 @@ const AppShell: React.FC = () => {
     deltaAuthError,
     deltaAuthAttempted,
     deltaSessionToken,
+    isCloudSessionReady,
     effectiveLikeOwnerId,
+    effectiveNotificationsEnabled,
+    effectiveNotificationPreferences,
     startDeltaAuth,
   } = useAuth();
   const { t } = useI18n();
@@ -523,13 +532,13 @@ const AppShell: React.FC = () => {
     };
   }, [authReady, isSuperAdmin, refreshCatalog, user]);
 
-  const notifPrefs = useMemo(() => resolveNotificationPreferences(profile), [profile]);
+  const notifPrefs = effectiveNotificationPreferences;
 
   const isNotificationVisible = useCallback(
     (n: NotificationItem): boolean => {
       // Manual Admin announcements are never disabled by content release preference toggles
       if (n.type === 'announcement') return true;
-      if (profile?.notificationsEnabled === false) return false;
+      if (!effectiveNotificationsEnabled) return false;
       switch (n.type) {
         case 'new_movie':
           return notifPrefs.newMovies;
@@ -547,7 +556,7 @@ const AppShell: React.FC = () => {
           return true;
       }
     },
-    [notifPrefs, profile?.notificationsEnabled]
+    [effectiveNotificationsEnabled, notifPrefs]
   );
 
   const isNotifVisibleRef = useRef(isNotificationVisible);
@@ -608,11 +617,17 @@ const AppShell: React.FC = () => {
       }
       let active = true;
       setLikedIds(new Set());
-      void fetchDeltaCloudLikedKeys(deltaSessionToken)
-        .then((lk) => {
-          if (active) setLikedIds(lk);
-        })
-        .catch(() => undefined);
+      void Promise.all([
+        fetchDeltaCloudLikedKeys(deltaSessionToken).catch(() => new Set<string>()),
+        fetchDeltaNotificationState(deltaSessionToken).catch(() => null),
+      ]).then(([lk, notifState]) => {
+        if (!active) return;
+        setLikedIds(lk);
+        if (notifState) {
+          setReadNotificationIds(new Set(notifState.readIds));
+          setDeletedNotificationIds(new Set(notifState.deletedIds));
+        }
+      });
       return () => {
         active = false;
       };
@@ -748,17 +763,27 @@ const AppShell: React.FC = () => {
     []
   );
 
-  const handleMarkedRead = useCallback((ids: string[]) => {
-    setReadNotificationIds((prev) => {
-      const next = new Set(prev);
-      ids.forEach((id) => next.add(id));
-      return next;
-    });
-  }, []);
+  const handleMarkedRead = useCallback(
+    (ids: string[]) => {
+      if (ids.length === 0) return;
+      setReadNotificationIds((prev) => {
+        const next = new Set(prev);
+        ids.forEach((id) => next.add(id));
+        return next;
+      });
+      if (user) {
+        void Promise.all(ids.map((id) => markNotificationRead(id)));
+      }
+      if (deltaSessionToken) {
+        void markDeltaNotificationsRead(deltaSessionToken, ids).catch(() => undefined);
+      }
+    },
+    [deltaSessionToken, user]
+  );
 
   const handleDeleteNotification = useCallback(
     async (notificationId: string): Promise<boolean> => {
-      if (!user) {
+      if (!isCloudSessionReady) {
         setAuthModalOpen(true);
         return false;
       }
@@ -768,7 +793,12 @@ const AppShell: React.FC = () => {
         return next;
       });
       try {
-        await markNotificationDeleted(notificationId);
+        if (user) {
+          await markNotificationDeleted(notificationId);
+        }
+        if (deltaSessionToken) {
+          await deleteDeltaNotification(deltaSessionToken, notificationId);
+        }
         return true;
       } catch (err) {
         setDeletedNotificationIds((prev) => {
@@ -780,19 +810,24 @@ const AppShell: React.FC = () => {
         return false;
       }
     },
-    [notify, t, user]
+    [deltaSessionToken, isCloudSessionReady, notify, t, user]
   );
 
   const handleRestoreNotification = useCallback(
     async (notificationId: string): Promise<boolean> => {
-      if (!user) return false;
+      if (!isCloudSessionReady) return false;
       setDeletedNotificationIds((prev) => {
         const next = new Set(prev);
         next.delete(notificationId);
         return next;
       });
       try {
-        await restoreDeletedNotification(notificationId);
+        if (user) {
+          await restoreDeletedNotification(notificationId);
+        }
+        if (deltaSessionToken) {
+          await restoreDeltaNotification(deltaSessionToken, notificationId);
+        }
         return true;
       } catch (err) {
         setDeletedNotificationIds((prev) => {
@@ -804,7 +839,38 @@ const AppShell: React.FC = () => {
         return false;
       }
     },
-    [notify, t, user]
+    [deltaSessionToken, isCloudSessionReady, notify, t, user]
+  );
+
+  const handleClearAllNotifications = useCallback(
+    async (ids: string[]): Promise<boolean> => {
+      if (!isCloudSessionReady) {
+        setAuthModalOpen(true);
+        return false;
+      }
+      if (ids.length === 0) return true;
+      const previous = new Set(deletedNotificationIds);
+      setDeletedNotificationIds((prev) => {
+        const next = new Set(prev);
+        ids.forEach((id) => next.add(id));
+        return next;
+      });
+      try {
+        if (user) {
+          await markNotificationsDeletedBatch(ids);
+        }
+        if (deltaSessionToken) {
+          await clearAllDeltaNotifications(deltaSessionToken, ids);
+        }
+        notify('All notifications cleared.');
+        return true;
+      } catch (err) {
+        setDeletedNotificationIds(previous);
+        notify(err instanceof Error ? err.message : t('error.generic'));
+        return false;
+      }
+    },
+    [deletedNotificationIds, deltaSessionToken, isCloudSessionReady, notify, t, user]
   );
 
   const handleSeedFromHome = useCallback(async () => {
@@ -824,14 +890,19 @@ const AppShell: React.FC = () => {
   const visibleNotifications = useMemo(
     () =>
       notifications.filter(
-        (n) => isNotificationVisible(n) && !(user && deletedNotificationIds.has(n.id))
+        (n) =>
+          isNotificationVisible(n) &&
+          !(isCloudSessionReady && deletedNotificationIds.has(n.id))
       ),
-    [deletedNotificationIds, isNotificationVisible, notifications, user]
+    [deletedNotificationIds, isCloudSessionReady, isNotificationVisible, notifications]
   );
 
   const unreadCount = useMemo(
-    () => (user ? visibleNotifications.filter((n) => !readNotificationIds.has(n.id)).length : 0),
-    [readNotificationIds, user, visibleNotifications]
+    () =>
+      isCloudSessionReady
+        ? visibleNotifications.filter((n) => !readNotificationIds.has(n.id)).length
+        : 0,
+    [isCloudSessionReady, readNotificationIds, visibleNotifications]
   );
 
   const showDeltaRetryBanner =
@@ -1136,6 +1207,7 @@ const AppShell: React.FC = () => {
             onMarkedRead={handleMarkedRead}
             onDeleteNotification={handleDeleteNotification}
             onRestoreNotification={handleRestoreNotification}
+            onClearAllNotifications={handleClearAllNotifications}
             onOpenAuth={() => setAuthModalOpen(true)}
             onNavigate={navigate}
           />

@@ -29,19 +29,88 @@ export function safeUrl(raw: string | undefined | null): string {
   }
 }
 
+const DEFAULT_MAX_AVATAR_DATA_URI_LENGTH = 350000;
+
+function detectRasterMimeFromBase64(b64: string): string | null {
+  if (b64.startsWith('iVBORw0KGgo')) return 'image/png';
+  if (b64.startsWith('/9j/')) return 'image/jpeg';
+  if (b64.startsWith('R0lGOD')) return 'image/gif';
+  if (b64.startsWith('UklGR')) return 'image/webp';
+  return null;
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const chunk = bytes.subarray(i, i + chunkSize);
+    binary += String.fromCharCode(...chunk);
+  }
+  return btoa(binary);
+}
+
 /**
- * Validates profile avatar URLs, additionally allowing safe base64 raster image data URIs
- * returned by the official Delta SDK (`listAvatarNickname` / `getDAppAcctInfo`).
- * Explicitly blocks SVG, HTML, javascript:, and non-image data URIs.
+ * Validates profile avatar URLs, allowing safe raster image data URIs and http(s)/relative assets.
+ * Never truncates a base64 data URI mid-stream (which would corrupt the image).
+ * Explicitly blocks SVG, HTML, javascript:, vbscript:, and non-image data URIs.
  */
-export function safeAvatarUrl(raw: string | undefined | null): string {
+export function safeAvatarUrl(
+  raw: string | undefined | null,
+  maxDataUriLength = DEFAULT_MAX_AVATAR_DATA_URI_LENGTH
+): string {
   if (!raw) return '';
   const trimmed = raw.trim();
   if (!trimmed) return '';
-  if (/^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=\s]+$/i.test(trimmed)) {
-    return trimmed.replace(/\s+/g, '').slice(0, 65536);
+  const dataUriMatch = trimmed.match(/^data:image\/(png|jpeg|jpg|webp|gif|avif|bmp|x-icon);base64,([A-Za-z0-9+/=\s]+)$/i);
+  if (dataUriMatch) {
+    const mime = dataUriMatch[1].toLowerCase() === 'jpg' ? 'jpeg' : dataUriMatch[1].toLowerCase();
+    const cleanedB64 = dataUriMatch[2].replace(/\s+/g, '');
+    const normalized = `data:image/${mime};base64,${cleanedB64}`;
+    return normalized.length <= maxDataUriLength ? normalized : '';
+  }
+  const compact = trimmed.replace(/\s+/g, '');
+  if (compact.length >= 24 && compact.length <= maxDataUriLength && /^[A-Za-z0-9+/=]+$/.test(compact)) {
+    const detectedMime = detectRasterMimeFromBase64(compact);
+    if (detectedMime) {
+      const normalized = `data:${detectedMime};base64,${compact}`;
+      return normalized.length <= maxDataUriLength ? normalized : '';
+    }
+  }
+  if (trimmed.startsWith('./') && !trimmed.includes('..') && !/^data:|^javascript:|^vbscript:/i.test(trimmed)) {
+    return trimmed.slice(0, 1000);
   }
   return safeUrl(trimmed);
+}
+
+/**
+ * Normalizes avatar values returned by the official Delta SDK (`listAvatarNickname` / `getDAppAcctInfo`),
+ * supporting strings (URL, data URI, raw raster base64) and binary byte arrays (`Uint8Array` / `number[]`).
+ */
+export function normalizeDeltaAvatar(
+  raw: unknown,
+  maxDataUriLength = DEFAULT_MAX_AVATAR_DATA_URI_LENGTH
+): string {
+  if (typeof raw === 'string') {
+    return safeAvatarUrl(raw, maxDataUriLength);
+  }
+  if (raw instanceof Uint8Array && raw.length > 0 && raw.length <= 262144) {
+    try {
+      const b64 = bytesToBase64(raw);
+      return safeAvatarUrl(b64, maxDataUriLength);
+    } catch {
+      return '';
+    }
+  }
+  if (Array.isArray(raw) && raw.length > 0 && raw.length <= 262144 && typeof raw[0] === 'number') {
+    try {
+      const bytes = Uint8Array.from(raw as number[]);
+      const b64 = bytesToBase64(bytes);
+      return safeAvatarUrl(b64, maxDataUriLength);
+    } catch {
+      return '';
+    }
+  }
+  return '';
 }
 
 export function sanitizeHtml(dirty: string): string {

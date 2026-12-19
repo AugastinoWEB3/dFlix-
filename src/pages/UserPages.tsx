@@ -22,6 +22,7 @@ import {
   X,
 } from 'lucide-react';
 import { BrandLogo } from '../components/BrandLogo';
+import { AvatarImage } from '../components/AvatarImage';
 import { LandscapeCard, PosterCard } from '../components/ContentCard';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { MediaUploadField } from '../components/MediaUploadField';
@@ -29,12 +30,10 @@ import {
   clearSearchHistory,
   clearUserWatchHistory,
   isVipActiveForProfile,
-  markNotificationRead,
 } from '../services/firestoreService';
-import { resolveNotificationPreferences, useAuth } from '../context/AuthContext';
+import { useAuth } from '../context/AuthContext';
 import { useTheme } from '../context/ThemeContext';
 import { useI18n } from '../i18n/i18nContext';
-import { safeAvatarUrl } from '../lib/sanitize';
 import type {
   AppRoute,
   MyListItem,
@@ -458,7 +457,7 @@ const SwipeableNotificationRow: React.FC<{
             ? 'none'
             : 'transform 220ms cubic-bezier(0.22, 1, 0.36, 1)',
         }}
-        className="relative bg-[#FFFFFF] dark:bg-[#0B0B0B] will-change-transform"
+        className="relative bg-[#FFFFFF] dark:bg-[#0B0B0B] will-change-transform flex items-stretch"
       >
         <button
           type="button"
@@ -469,7 +468,7 @@ const SwipeableNotificationRow: React.FC<{
             }
             onOpen(notification);
           }}
-          className={`w-full py-4 px-3 flex items-start gap-4 text-start transition-colors hover:bg-[#F4F6F5] dark:hover:bg-[#202020]/50 ${
+          className={`flex-1 min-w-0 py-4 px-3 flex items-start gap-4 text-start transition-colors hover:bg-[#F4F6F5] dark:hover:bg-[#202020]/50 ${
             !isRead ? 'bg-[#FF7A00]/6' : ''
           }`}
         >
@@ -497,6 +496,31 @@ const SwipeableNotificationRow: React.FC<{
             <p className="mt-1 text-sm text-[#3A5448] dark:text-[#B3B3B3]">{notification.message}</p>
           </div>
         </button>
+        <div className={`flex items-center pe-2 shrink-0 ${!isRead ? 'bg-[#FF7A00]/6' : ''}`}>
+          <button
+            type="button"
+            aria-label={`Delete ${notification.title}`}
+            title="Delete notification"
+            onClick={(e) => {
+              e.stopPropagation();
+              if (!isSignedIn) {
+                onRequireAuth();
+                return;
+              }
+              setDismissing(true);
+              removeTimerRef.current = window.setTimeout(() => {
+                void onDelete(notification).then((ok) => {
+                  if (!ok) {
+                    setDismissing(false);
+                  }
+                });
+              }, 160);
+            }}
+            className="p-2 rounded-lg text-[#83A392] dark:text-[#B3B3B3] hover:text-red-600 dark:hover:text-red-400 hover:bg-red-500/10 transition-colors"
+          >
+            <Trash2 className="w-4 h-4" />
+          </button>
+        </div>
       </div>
     </div>
   );
@@ -508,6 +532,7 @@ export const NotificationsPage: React.FC<{
   onMarkedRead: (ids: string[]) => void;
   onDeleteNotification: (id: string) => Promise<boolean>;
   onRestoreNotification: (id: string) => Promise<boolean>;
+  onClearAllNotifications: (ids: string[]) => Promise<boolean>;
   onOpenAuth: () => void;
   onNavigate: (route: AppRoute) => void;
 }> = ({
@@ -516,12 +541,15 @@ export const NotificationsPage: React.FC<{
   onMarkedRead,
   onDeleteNotification,
   onRestoreNotification,
+  onClearAllNotifications,
   onOpenAuth,
   onNavigate,
 }) => {
-  const { user } = useAuth();
+  const { isCloudSessionReady } = useAuth();
   const { t, formatDate } = useI18n();
   const [undoItem, setUndoItem] = useState<NotificationItem | null>(null);
+  const [confirmClearAll, setConfirmClearAll] = useState(false);
+  const [clearingAll, setClearingAll] = useState(false);
   const undoTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
@@ -531,8 +559,7 @@ export const NotificationsPage: React.FC<{
   }, []);
 
   const handleOpen = async (n: NotificationItem) => {
-    if (user && !readIds.has(n.id)) {
-      await markNotificationRead(n.id);
+    if (isCloudSessionReady && !readIds.has(n.id)) {
       onMarkedRead([n.id]);
     }
     if (n.contentType === 'movie' && n.contentId) {
@@ -559,11 +586,12 @@ export const NotificationsPage: React.FC<{
     }
   };
 
-  const handleMarkAll = async () => {
+  const handleMarkAll = () => {
     const unread = notifications.filter((n) => !readIds.has(n.id)).map((n) => n.id);
     if (unread.length === 0) return;
-    if (user) {
-      await Promise.all(unread.map((id) => markNotificationRead(id)));
+    if (!isCloudSessionReady) {
+      onOpenAuth();
+      return;
     }
     onMarkedRead(unread);
   };
@@ -588,6 +616,19 @@ export const NotificationsPage: React.FC<{
     await onRestoreNotification(targetId);
   };
 
+  const handleConfirmClearAll = async () => {
+    const ids = notifications.map((n) => n.id);
+    setConfirmClearAll(false);
+    if (ids.length === 0) return;
+    setClearingAll(true);
+    setUndoItem(null);
+    try {
+      await onClearAllNotifications(ids);
+    } finally {
+      setClearingAll(false);
+    }
+  };
+
   return (
     <div className="max-w-3xl mx-auto px-4 sm:px-6 py-8 sm:py-10 space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[#DDE4E0] dark:border-[#2A2A2A]/70 pb-5">
@@ -595,15 +636,26 @@ export const NotificationsPage: React.FC<{
           <Bell className="w-6 h-6 text-[#FF7A00]" />
           <h1 className="font-display text-2xl sm:text-3xl font-bold">{t('notif.title')}</h1>
         </div>
-        <div className="flex items-center gap-4">
+        <div className="flex flex-wrap items-center gap-4">
           {notifications.some((n) => !readIds.has(n.id)) && (
             <button
               type="button"
-              onClick={() => void handleMarkAll()}
+              onClick={handleMarkAll}
               className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#FF7A00] hover:underline"
             >
               <CheckCheck className="w-4 h-4" />
               {t('action.markAllRead')}
+            </button>
+          )}
+          {notifications.length > 0 && isCloudSessionReady && (
+            <button
+              type="button"
+              disabled={clearingAll}
+              onClick={() => setConfirmClearAll(true)}
+              className="inline-flex items-center gap-1.5 text-xs font-semibold text-red-600 dark:text-red-400 hover:underline disabled:opacity-50"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              Clear all
             </button>
           )}
           <button
@@ -661,7 +713,7 @@ export const NotificationsPage: React.FC<{
                 key={n.id}
                 notification={n}
                 isRead={isRead}
-                isSignedIn={Boolean(user)}
+                isSignedIn={isCloudSessionReady}
                 typeLabel={t(`notif.${n.type}` as Parameters<typeof t>[0])}
                 dateLabel={formatDate(n.createdAt) || 'Today'}
                 readLabel={t('notif.read')}
@@ -674,6 +726,15 @@ export const NotificationsPage: React.FC<{
           })}
         </div>
       )}
+
+      <ConfirmDialog
+        open={confirmClearAll}
+        title="Clear all notifications"
+        message="This will clear all visible notifications from your account only. Other users will not be affected."
+        confirmLabel="Clear all"
+        onCancel={() => setConfirmClearAll(false)}
+        onConfirm={() => void handleConfirmClearAll()}
+      />
     </div>
   );
 };
@@ -873,9 +934,13 @@ export const SettingsPage: React.FC<{
     profile,
     adminRole,
     canAccessAdminStudio,
+    isCloudSessionReady,
     isDeltaEnv,
     deltaUser,
     cloudBridgeMode,
+    effectiveNotificationsEnabled,
+    effectiveEmailUpdatesEnabled,
+    effectiveNotificationPreferences,
     logout,
     updateProfilePreferences,
   } = useAuth();
@@ -994,18 +1059,13 @@ export const SettingsPage: React.FC<{
             isDeltaEnv && deltaUser && !user ? (
               <div className="space-y-5 rounded-xl border border-[#DDE4E0] dark:border-[#2A2A2A] bg-[#FFFFFF] dark:bg-[#181818] p-6">
                 <div className="flex items-center gap-4 pb-5 border-b border-[#DDE4E0] dark:border-[#2A2A2A]/70">
-                  {safeAvatarUrl(deltaUser.avatar) ? (
-                    <img
-                      src={safeAvatarUrl(deltaUser.avatar)}
-                      alt={deltaUser.username}
-                      referrerPolicy="no-referrer"
-                      className="w-16 h-16 rounded-full object-cover border-2 border-[#FF7A00] shrink-0"
-                    />
-                  ) : (
-                    <span className="w-16 h-16 rounded-full bg-[#123D2A] dark:bg-[#202020] text-white text-xl font-bold flex items-center justify-center border-2 border-[#FF7A00] shrink-0">
-                      {(deltaUser.username || deltaUser.did || 'D').charAt(0).toUpperCase()}
-                    </span>
-                  )}
+                  <AvatarImage
+                    src={deltaUser.avatar}
+                    alt={deltaUser.username}
+                    fallbackText={deltaUser.username || deltaUser.did || 'D'}
+                    className="w-16 h-16 rounded-full object-cover border-2 border-[#FF7A00] shrink-0"
+                    fallbackClassName="w-16 h-16 rounded-full bg-[#123D2A] dark:bg-[#202020] text-white text-xl font-bold flex items-center justify-center border-2 border-[#FF7A00] shrink-0"
+                  />
                   <div className="min-w-0">
                     <h2 className="font-display text-xl font-bold truncate">{deltaUser.username}</h2>
                     <p className="text-xs font-mono text-[#3A5448] dark:text-[#B3B3B3] truncate">
@@ -1267,7 +1327,7 @@ export const SettingsPage: React.FC<{
           )}
 
           {activeTab === 'notifications' && (() => {
-            const categoryPrefs = resolveNotificationPreferences(profile);
+            const categoryPrefs = effectiveNotificationPreferences;
             const categoryControls: {
               key: keyof NotificationCategoryPreferences;
               label: string;
@@ -1280,6 +1340,11 @@ export const SettingsPage: React.FC<{
               { key: 'newVideos', label: t('settings.notifCatVideos'), desc: t('settings.notifCatVideosDesc') },
               { key: 'newNews', label: t('settings.notifCatNews'), desc: t('settings.notifCatNewsDesc') },
             ];
+            const saveNotifPatch = (patch: Parameters<typeof updateProfilePreferences>[0]) => {
+              void updateProfilePreferences(patch)
+                .then(() => onNotify(t('settings.saved')))
+                .catch((err) => onNotify(err instanceof Error ? err.message : t('error.generic')));
+            };
             return (
               <div className="space-y-6">
                 <h2 className="font-display text-xl font-bold">{t('settings.notifications')}</h2>
@@ -1289,12 +1354,9 @@ export const SettingsPage: React.FC<{
                     <span className="text-sm font-medium">{t('settings.pushNotif')}</span>
                     <input
                       type="checkbox"
-                      checked={profile?.notificationsEnabled ?? true}
-                      disabled={!user}
-                      onChange={(e) => {
-                        void updateProfilePreferences({ notificationsEnabled: e.target.checked });
-                        onNotify(t('settings.saved'));
-                      }}
+                      checked={effectiveNotificationsEnabled}
+                      disabled={!isCloudSessionReady}
+                      onChange={(e) => saveNotifPatch({ notificationsEnabled: e.target.checked })}
                       className="w-4 h-4 accent-[#FF7A00]"
                     />
                   </label>
@@ -1302,12 +1364,9 @@ export const SettingsPage: React.FC<{
                     <span className="text-sm font-medium">{t('settings.emailUpdates')}</span>
                     <input
                       type="checkbox"
-                      checked={profile?.emailUpdatesEnabled ?? false}
-                      disabled={!user}
-                      onChange={(e) => {
-                        void updateProfilePreferences({ emailUpdatesEnabled: e.target.checked });
-                        onNotify(t('settings.saved'));
-                      }}
+                      checked={effectiveEmailUpdatesEnabled}
+                      disabled={!isCloudSessionReady}
+                      onChange={(e) => saveNotifPatch({ emailUpdatesEnabled: e.target.checked })}
                       className="w-4 h-4 accent-[#FF7A00]"
                     />
                   </label>
@@ -1324,7 +1383,7 @@ export const SettingsPage: React.FC<{
                   <div className="divide-y divide-[#DDE4E0] dark:divide-[#2A2A2A] border-y border-[#DDE4E0] dark:border-[#2A2A2A]">
                     {categoryControls.map((item) => {
                       const enabled = categoryPrefs[item.key];
-                      const masterOff = profile?.notificationsEnabled === false;
+                      const masterOff = !effectiveNotificationsEnabled;
                       return (
                         <div key={item.key} className="py-3.5 flex items-center justify-between gap-4">
                           <div className="min-w-0">
@@ -1336,13 +1395,12 @@ export const SettingsPage: React.FC<{
                             role="switch"
                             aria-checked={enabled}
                             aria-label={item.label}
-                            disabled={!user}
-                            onClick={() => {
-                              void updateProfilePreferences({
+                            disabled={!isCloudSessionReady}
+                            onClick={() =>
+                              saveNotifPatch({
                                 notificationPreferences: { [item.key]: !enabled },
-                              });
-                              onNotify(t('settings.saved'));
-                            }}
+                              })
+                            }
                             className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors focus:outline-none focus:ring-2 focus:ring-[#FF7A00]/50 disabled:opacity-50 ${
                               enabled ? 'bg-[#FF7A00]' : 'bg-[#DDE4E0] dark:bg-[#2A2A2A]'
                             }`}
@@ -1359,7 +1417,9 @@ export const SettingsPage: React.FC<{
                   </div>
                 </div>
 
-                {!user && <p className="text-xs text-[#83A392] dark:text-[#B3B3B3]">{t('detail.signInToInteract')}</p>}
+                {!isCloudSessionReady && (
+                  <p className="text-xs text-[#83A392] dark:text-[#B3B3B3]">{t('detail.signInToInteract')}</p>
+                )}
               </div>
             );
           })()}

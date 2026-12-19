@@ -39,6 +39,7 @@ import {
   type TranslatedCommentData,
 } from '../services/translationService';
 import { safeAvatarUrl } from '../lib/sanitize';
+import { AvatarImage } from './AvatarImage';
 import { getLanguageMeta } from '../i18n/languages';
 import { useAuth } from '../context/AuthContext';
 import { useI18n } from '../i18n/i18nContext';
@@ -623,18 +624,13 @@ export const CommentsSection: React.FC<CommentsSectionProps> = ({
         } ${c.status === 'hidden' ? 'opacity-55' : ''}`}
       >
         <div className="flex items-start gap-3">
-          {avatarSrc ? (
-            <img
-              src={avatarSrc}
-              alt={c.authorName}
-              referrerPolicy="no-referrer"
-              className="w-8 h-8 rounded-full object-cover shrink-0 mt-0.5"
-            />
-          ) : (
-            <span className="w-8 h-8 rounded-full bg-[#123D2A] dark:bg-[#202020] text-white text-xs font-semibold flex items-center justify-center shrink-0 mt-0.5">
-              {(c.authorName || 'D').charAt(0).toUpperCase()}
-            </span>
-          )}
+          <AvatarImage
+            src={avatarSrc}
+            alt={c.authorName}
+            fallbackText={c.authorName || 'D'}
+            className="w-8 h-8 rounded-full object-cover shrink-0 mt-0.5"
+            fallbackClassName="w-8 h-8 rounded-full bg-[#123D2A] dark:bg-[#202020] text-white text-xs font-semibold flex items-center justify-center shrink-0 mt-0.5"
+          />
           <div className="flex-1 min-w-0">
             <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs">
               <span className="font-semibold text-[#081F16] dark:text-white">{c.authorName}</span>
@@ -938,18 +934,13 @@ export const CommentsSection: React.FC<CommentsSectionProps> = ({
       {isCloudSessionReady ? (
         <form onSubmit={(e) => void handleSubmit(e)} className="mb-6 space-y-3">
           <div className="flex items-start gap-3">
-            {effectiveAvatarUrl ? (
-              <img
-                src={effectiveAvatarUrl}
-                alt={effectiveDisplayName}
-                referrerPolicy="no-referrer"
-                className="w-9 h-9 rounded-full object-cover border border-[#FF7A00]/60 shrink-0 mt-0.5"
-              />
-            ) : (
-              <span className="w-9 h-9 rounded-full bg-[#123D2A] dark:bg-[#202020] text-white text-xs font-semibold flex items-center justify-center border border-[#FF7A00]/60 shrink-0 mt-0.5">
-                {(effectiveDisplayName || 'D').charAt(0).toUpperCase()}
-              </span>
-            )}
+            <AvatarImage
+              src={effectiveAvatarUrl}
+              alt={effectiveDisplayName}
+              fallbackText={effectiveDisplayName || 'D'}
+              className="w-9 h-9 rounded-full object-cover border border-[#FF7A00]/60 shrink-0 mt-0.5"
+              fallbackClassName="w-9 h-9 rounded-full bg-[#123D2A] dark:bg-[#202020] text-white text-xs font-semibold flex items-center justify-center border border-[#FF7A00]/60 shrink-0 mt-0.5"
+            />
             <textarea
               value={draft}
               onChange={(e) => setDraft(e.target.value)}
