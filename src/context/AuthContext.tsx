@@ -272,28 +272,59 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     deltaSessionTokenRef.current = null;
 
     try {
-      const tokenResult = await requestDeltaIdentToken();
-      if (!tokenResult) {
+      const attemptAuth = async (): Promise<
+        | { outcome: 'cancelled' }
+        | { outcome: 'verified'; sessionToken: string; user: DeltaVerifiedUser }
+        | { outcome: 'unverified'; message: string }
+        | { outcome: 'failed'; message: string; errorCode?: string }
+      > => {
+        const tokenResult = await requestDeltaIdentToken();
+        if (!tokenResult) {
+          return { outcome: 'cancelled' };
+        }
+        const verification = await verifyDeltaTokenWithBackend(tokenResult);
+        if (verification.status === 'verified') {
+          return {
+            outcome: 'verified',
+            sessionToken: verification.sessionToken,
+            user: verification.user,
+          };
+        }
+        if (verification.status === 'unverified') {
+          return { outcome: 'unverified', message: verification.message };
+        }
+        return {
+          outcome: 'failed',
+          message: verification.message,
+          errorCode: verification.errorCode,
+        };
+      };
+
+      let result = await attemptAuth();
+
+      // If the backend reports the token genuinely expired, request one fresh token from
+      // the Delta SDK and immediately verify it with the backend (never bypass or loop).
+      if (result.outcome === 'failed' && result.errorCode === 'token_expired') {
+        result = await attemptAuth();
+      }
+
+      if (result.outcome === 'verified') {
+        deltaSessionTokenRef.current = result.sessionToken;
+        setDeltaUser(result.user);
+        setDeltaAuthState('authenticated');
+        setDeltaAuthError(null);
+      } else if (result.outcome === 'cancelled') {
         setDeltaUser(null);
         setDeltaAuthState('cancelled');
         setDeltaAuthError('Delta sign-in was cancelled or returned no identity token. Tap Retry to sign in.');
-        return;
-      }
-
-      const verification = await verifyDeltaTokenWithBackend(tokenResult);
-      if (verification.status === 'verified') {
-        deltaSessionTokenRef.current = verification.sessionToken;
-        setDeltaUser(verification.user);
-        setDeltaAuthState('authenticated');
-        setDeltaAuthError(null);
-      } else if (verification.status === 'unverified') {
+      } else if (result.outcome === 'unverified') {
         setDeltaUser(null);
         setDeltaAuthState('unverified');
-        setDeltaAuthError(verification.message);
+        setDeltaAuthError(result.message);
       } else {
         setDeltaUser(null);
         setDeltaAuthState('error');
-        setDeltaAuthError(verification.message);
+        setDeltaAuthError(result.message);
       }
     } catch {
       setDeltaUser(null);

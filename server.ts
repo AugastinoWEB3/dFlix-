@@ -21,7 +21,79 @@ const DELTA_SUPER_ADMIN_USERNAME = 'Augastino';
 const FIREBASE_PROJECT_ID = 'empyrean-patrol-bvxch';
 const BOOTSTRAP_ADMIN_EMAILS = ['frank.gwaza.fg@gmail.com'];
 const DELTA_SESSION_TTL_MS = 12 * 60 * 60 * 1000;
+const DELTA_EXPIRATION_CLOCK_SKEW_MS = 60 * 1000;
 const EPHEMERAL_SESSION_SECRET = crypto.randomBytes(32).toString('hex');
+
+function normalizeEpochIntegerToMs(value: bigint): number | null {
+  // Relative durations/TTLs (e.g. 3600, 86400, 2592000) are not Unix epoch timestamps.
+  // 1_000_000_000 seconds corresponds to 2001-09-09T01:46:40Z.
+  if (value < 1_000_000_000n) {
+    return null;
+  }
+  // Unix seconds: 1e9 .. < 1e11 (years 2001 .. 5138)
+  if (value < 100_000_000_000n) {
+    return Number(value * 1_000n);
+  }
+  // Unix milliseconds: 1e11 .. < 1e14 (years 1973 .. 5138)
+  if (value < 100_000_000_000_000n) {
+    return Number(value);
+  }
+  // Unix microseconds: 1e14 .. < 1e17 (years 1973 .. 5138)
+  if (value < 100_000_000_000_000_000n) {
+    return Number(value / 1_000n);
+  }
+  // ICP nanoseconds (Time.now()): >= 1e17
+  const ms = value / 1_000_000n;
+  const asNum = Number(ms);
+  return Number.isFinite(asNum) && asNum > 0 ? asNum : null;
+}
+
+/**
+ * Normalizes a Delta `AppIdentityToken.expiration` value into a UTC epoch millisecond timestamp.
+ * Handles Unix seconds, milliseconds, microseconds, ICP nanoseconds, and ISO-8601 strings.
+ * Returns `null` for absent, unparseable, or non-epoch values (e.g. relative durations < 1e9)
+ * so the on-chain Delta Account Canister remains the authoritative validity check.
+ */
+function parseDeltaExpirationToUtcMs(raw: unknown): number | null {
+  if (raw === null || raw === undefined) return null;
+
+  if (typeof raw === 'number') {
+    if (!Number.isFinite(raw) || raw <= 0) return null;
+    return normalizeEpochIntegerToMs(BigInt(Math.floor(raw)));
+  }
+
+  if (typeof raw === 'bigint') {
+    if (raw <= 0n) return null;
+    return normalizeEpochIntegerToMs(raw);
+  }
+
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+
+    if (/^\d+$/.test(trimmed)) {
+      try {
+        const val = BigInt(trimmed);
+        return val > 0n ? normalizeEpochIntegerToMs(val) : null;
+      } catch {
+        return null;
+      }
+    }
+
+    if (/^\d+\.\d+$/.test(trimmed)) {
+      const asNum = Number(trimmed);
+      if (Number.isFinite(asNum) && asNum > 0) {
+        return normalizeEpochIntegerToMs(BigInt(Math.floor(asNum)));
+      }
+      return null;
+    }
+
+    const parsedMs = Date.parse(trimmed);
+    return Number.isFinite(parsedMs) && parsedMs > 0 ? parsedMs : null;
+  }
+
+  return null;
+}
 
 function getDeltaSessionSecret(): string {
   const configured = (process.env.DELTA_SESSION_SECRET || '').trim();
@@ -127,6 +199,7 @@ const deltaAccountIdlFactory: IDL.InterfaceFactory = ({ IDL: idl }) => {
   });
   return idl.Service({
     getDAppAcctInfo: idl.Func([IdentityToken, AppId], [DAppAcctInfo], ['query']),
+    appTokenStatus: idl.Func([AppId, IdentityToken], [idl.Text], ['query']),
   });
 };
 
@@ -150,6 +223,7 @@ function buildAcctClient(accCanisterId: string, identityToken: DeltaIdentityToke
   const agent = getDeltaIcpAgent();
   const account = Actor.createActor<{
     getDAppAcctInfo: (identityToken: DeltaIdentityToken, appId: bigint) => Promise<DeltaOnChainAcctInfo>;
+    appTokenStatus: (appId: bigint, identityToken: DeltaIdentityToken) => Promise<string>;
   }>(deltaAccountIdlFactory, {
     agent,
     canisterId: accCanisterId,
@@ -586,26 +660,18 @@ async function handleDeltaAuth(req: Request, res: Response): Promise<void> {
     return;
   }
 
-  // Step 1: Reject client-supplied expiration if already elapsed (nanoseconds or milliseconds)
-  if (typeof body.expiration === 'number' || typeof body.expiration === 'string') {
-    const expStr = String(body.expiration).trim();
-    if (/^\d+$/.test(expStr)) {
-      try {
-        const expVal = BigInt(expStr);
-        const nowMs = BigInt(Date.now());
-        // ICP timestamps are typically nanoseconds (>= 1e16), JS timestamps are milliseconds (~1.7e12)
-        const nowComparable = expVal > 10_000_000_000_000_000n ? nowMs * 1_000_000n : expVal > 10_000_000_000_000n ? nowMs * 1_000n : nowMs;
-        if (expVal > 0n && expVal <= nowComparable) {
-          res.status(401).json({
-            verified: false,
-            error: 'Delta identity token has expired. Please re-authenticate.',
-          });
-          return;
-        }
-      } catch {
-        // Ignore unparseable optional expiration; on-chain canister query remains authoritative
-      }
-    }
+  // Step 1: Reject client-supplied expiration ONLY when it is a valid UTC epoch timestamp
+  // (seconds, ms, microseconds, ICP nanoseconds, or ISO-8601) that has genuinely elapsed
+  // beyond the small clock-skew tolerance. Relative TTL values (< 1e9) are ignored here so
+  // the authoritative on-chain Account Canister check in Step 3 decides token validity.
+  const expUtcMs = parseDeltaExpirationToUtcMs(body.expiration);
+  if (expUtcMs !== null && expUtcMs + DELTA_EXPIRATION_CLOCK_SKEW_MS <= Date.now()) {
+    res.status(401).json({
+      verified: false,
+      errorCode: 'token_expired',
+      error: 'Delta identity token has expired. Please re-authenticate.',
+    });
+    return;
   }
 
   // Step 2: Verify on Delta's official Main Canister (ojpsk-siaaa-aaaam-adtea-cai) that
@@ -626,6 +692,7 @@ async function handleDeltaAuth(req: Request, res: Response): Promise<void> {
   if (!authoritativeCanisterId || authoritativeCanisterId !== accCanisterId) {
     res.status(401).json({
       verified: false,
+      errorCode: 'canister_mismatch',
       error: 'Account canister verification failed: canister does not match the official Delta account canister for this DID.',
     });
     return;
@@ -633,15 +700,48 @@ async function handleDeltaAuth(req: Request, res: Response): Promise<void> {
 
   // Step 3: Official Delta `buildAcctClient` + `account.getDAppAcctInfo(identityToken, appId)` verification
   // against the verified Delta Account Canister on ICP.
+  const { account, identityToken: verifiedTokenArg } = buildAcctClient(authoritativeCanisterId, identityToken);
   let acctInfo: DeltaOnChainAcctInfo;
   try {
-    const { account, identityToken: verifiedTokenArg } = buildAcctClient(authoritativeCanisterId, identityToken);
     acctInfo = await account.getDAppAcctInfo(verifiedTokenArg, BigInt(effectiveAppId));
   } catch (err) {
     const rawMsg = err instanceof Error ? err.message : String(err);
+    // Check official appTokenStatus only on failure to distinguish genuine expiration from unauthorized apps
+    try {
+      const tokenStatus = await account.appTokenStatus(BigInt(effectiveAppId), verifiedTokenArg);
+      const normalizedStatus = typeof tokenStatus === 'string' ? tokenStatus.trim().toLowerCase() : '';
+      if (normalizedStatus.includes('expir')) {
+        res.status(401).json({
+          verified: false,
+          errorCode: 'token_expired',
+          error: 'Delta identity token has expired. Please re-authenticate.',
+        });
+        return;
+      }
+      if (normalizedStatus === 'unauthorized') {
+        res.status(401).json({
+          verified: false,
+          errorCode: 'unauthorized',
+          error: 'This Delta account has not authorized dFlix+ or the identity token is invalid. Please re-authenticate in Delta.',
+        });
+        return;
+      }
+    } catch {
+      // Fall through to standard rejection mapping below
+    }
+
+    if (/expir/i.test(rawMsg)) {
+      res.status(401).json({
+        verified: false,
+        errorCode: 'token_expired',
+        error: 'Delta identity token has expired. Please re-authenticate.',
+      });
+      return;
+    }
     if (rawMsg.includes('theAppHasNotBeenAuthorizedByOwner')) {
       res.status(401).json({
         verified: false,
+        errorCode: 'unauthorized',
         error: 'This Delta account has not authorized dFlix+ or the identity token is invalid. Please re-authenticate in Delta.',
       });
       return;
@@ -649,6 +749,7 @@ async function handleDeltaAuth(req: Request, res: Response): Promise<void> {
     if (rawMsg.includes('IC0406') || rawMsg.includes('Reject code: 4') || rawMsg.includes('Reject code: 5')) {
       res.status(401).json({
         verified: false,
+        errorCode: 'invalid_token',
         error: 'Delta Account Canister rejected the identity token. Please sign in again.',
       });
       return;

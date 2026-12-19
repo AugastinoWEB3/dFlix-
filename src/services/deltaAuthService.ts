@@ -8,7 +8,7 @@ import type {
 declare global {
   interface Window {
     delta?: {
-      readonly AppId?: number;
+      readonly AppId?: number | string | (() => number | string | Promise<number | string>);
       authByIdentToken?: () => Promise<
         | {
             accCanisterId?: unknown;
@@ -71,11 +71,24 @@ export function isDeltaEnvironment(): boolean {
 /**
  * Reads the official Mini App numeric ID injected by the Delta WebView host (`window.delta.AppId`).
  */
-export function getDeltaHostAppId(): number | undefined {
+export async function getDeltaHostAppId(): Promise<number | undefined> {
   if (typeof window === 'undefined' || !window.delta) return undefined;
-  const raw = window.delta.AppId;
-  if (typeof raw === 'number' && Number.isInteger(raw) && raw > 0) {
-    return raw;
+  try {
+    const raw =
+      typeof window.delta.AppId === 'function'
+        ? await window.delta.AppId()
+        : window.delta.AppId;
+    if (typeof raw === 'number' && Number.isInteger(raw) && raw > 0) {
+      return raw;
+    }
+    if (typeof raw === 'string' && /^\d+$/.test(raw.trim())) {
+      const parsed = Number(raw.trim());
+      if (Number.isSafeInteger(parsed) && parsed > 0) {
+        return parsed;
+      }
+    }
+  } catch {
+    // Backend DELTA_APP_ID env var remains authoritative
   }
   return undefined;
 }
@@ -121,7 +134,7 @@ export async function requestDeltaIdentToken(): Promise<DeltaAuthTokenResult | n
         ? res.expiration.toString()
         : undefined;
 
-  const appId = getDeltaHostAppId();
+  const appId = await getDeltaHostAppId();
 
   return {
     accCanisterId,
@@ -144,6 +157,7 @@ export type VerifyDeltaTokenResult =
   | {
       status: 'failed';
       message: string;
+      errorCode?: string;
     };
 
 /**
@@ -184,6 +198,7 @@ export async function verifyDeltaTokenWithBackend(
   let payload: {
     verified?: boolean;
     verificationStatus?: string;
+    errorCode?: string;
     sessionToken?: string;
     user?: DeltaVerifiedUser;
     error?: string;
@@ -213,6 +228,7 @@ export async function verifyDeltaTokenWithBackend(
   if (!response.ok || !payload.verified || !payload.sessionToken || !payload.user?.did) {
     return {
       status: 'failed',
+      errorCode: typeof payload.errorCode === 'string' ? payload.errorCode : undefined,
       message: payload.error || 'Delta identity verification failed. Please retry.',
     };
   }
