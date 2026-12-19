@@ -36,7 +36,16 @@ export const Layout: React.FC<LayoutProps> = ({
   onOpenAuth,
   children,
 }) => {
-  const { user, profile, isAnalyticsAdmin, logout } = useAuth();
+  const {
+    user,
+    profile,
+    deltaUser,
+    isDeltaEnv,
+    canAccessAdminStudio,
+    effectiveDisplayName,
+    logout,
+  } = useAuth();
+  const hasActiveAccount = Boolean(user || deltaUser);
   const { t } = useI18n();
   const [scrolled, setScrolled] = useState(false);
   const [userMenuOpen, setUserMenuOpen] = useState(false);
@@ -169,7 +178,7 @@ export const Layout: React.FC<LayoutProps> = ({
               )}
             </button>
 
-            {user ? (
+            {hasActiveAccount ? (
               <div className="relative" ref={menuRef}>
                 <button
                   type="button"
@@ -177,16 +186,16 @@ export const Layout: React.FC<LayoutProps> = ({
                   aria-label={t('nav.profile')}
                   className="flex items-center gap-2 p-1 rounded-lg hover:bg-black/5 dark:hover:bg-white/10 transition-colors shrink-0"
                 >
-                  {profile?.photoURL || user.photoURL ? (
+                  {profile?.photoURL || user?.photoURL ? (
                     <img
-                      src={profile?.photoURL || user.photoURL || ''}
-                      alt={profile?.displayName || user.displayName || 'Profile'}
+                      src={profile?.photoURL || user?.photoURL || ''}
+                      alt={effectiveDisplayName}
                       referrerPolicy="no-referrer"
                       className="w-8 h-8 rounded-full object-cover border border-[#FF7A00]/60"
                     />
                   ) : (
                     <span className="w-8 h-8 rounded-full bg-[#123D2A] dark:bg-[#202020] text-white text-xs font-semibold flex items-center justify-center border border-[#FF7A00]/60">
-                      {(profile?.displayName || user.email || 'U').charAt(0).toUpperCase()}
+                      {(effectiveDisplayName || user?.email || 'U').charAt(0).toUpperCase()}
                     </span>
                   )}
                 </button>
@@ -195,10 +204,10 @@ export const Layout: React.FC<LayoutProps> = ({
                   <div className="absolute end-0 mt-2 w-60 rounded-xl bg-[#FFFFFF] dark:bg-[#181818] border border-[#DDE4E0] dark:border-[#2A2A2A] shadow-xl py-1.5 z-50">
                     <div className="px-4 py-2.5 border-b border-[#DDE4E0] dark:border-[#2A2A2A]">
                       <p className="text-sm font-semibold text-[#081F16] dark:text-white truncate">
-                        {profile?.displayName || user.displayName || 'Member'}
+                        {effectiveDisplayName}
                       </p>
-                      <p className="text-xs text-[#3A5448] dark:text-[#B3B3B3] truncate">
-                        {user.email}
+                      <p className="text-xs text-[#3A5448] dark:text-[#B3B3B3] truncate font-mono">
+                        {isDeltaEnv && deltaUser ? `DID: ${deltaUser.did}` : user?.email}
                       </p>
                       {profile?.vipStatus && profile.vipStatus !== 'none' && profile.vipStatus !== 'expired' && (
                         <p className="mt-1 inline-flex items-center gap-1 text-[11px] font-semibold text-[#FF7A00]">
@@ -240,7 +249,7 @@ export const Layout: React.FC<LayoutProps> = ({
                       <Settings className="w-4 h-4 text-[#FF7A00]" />
                       {t('nav.settings')}
                     </button>
-                    {isAnalyticsAdmin && (
+                    {canAccessAdminStudio && (
                       <button
                         type="button"
                         onClick={() => {
@@ -333,7 +342,7 @@ export const Layout: React.FC<LayoutProps> = ({
             <button type="button" onClick={() => onNavigate({ page: 'settings', tab: 'privacyPolicy' })} className="hover:text-[#FF7A00] transition-colors">
               {t('settings.privacyPolicy')}
             </button>
-            {isAnalyticsAdmin && (
+            {canAccessAdminStudio && (
               <button
                 type="button"
                 onClick={() => onNavigate({ page: 'admin', section: 'overview' })}
@@ -436,7 +445,7 @@ export const Layout: React.FC<LayoutProps> = ({
                 </button>
               );
             })}
-            {isAnalyticsAdmin && (
+            {canAccessAdminStudio && (
               <button
                 type="button"
                 onClick={() => {
@@ -450,7 +459,7 @@ export const Layout: React.FC<LayoutProps> = ({
               </button>
             )}
             <div className="pt-2 border-t border-[#DDE4E0] dark:border-[#2A2A2A]">
-              {user ? (
+              {hasActiveAccount ? (
                 <button
                   type="button"
                   onClick={async () => {

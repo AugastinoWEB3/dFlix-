@@ -45,6 +45,7 @@ export type AdminSection =
   | 'notifications'
   | 'comments'
   | 'admins'
+  | 'delta-users'
   | 'vip'
   | 'settings';
 
@@ -437,3 +438,44 @@ export const BRAND_ASSETS = {
   thumbSoundstage: './src/assets/images/thumb_lagos_soundstage_1796588070988.jpg',
   newsFestival: './src/assets/images/news_film_festival_1796588071680.jpg',
 } as const;
+
+export const DELTA_SUPER_ADMIN_DID = 'D2YU0FEB5P3R5';
+export const DELTA_SUPER_ADMIN_USERNAME = 'Augastino';
+
+export type DeltaAuthState =
+  | 'idle'
+  | 'authenticating'
+  | 'authenticated'
+  | 'cancelled'
+  | 'unverified'
+  | 'error';
+
+export interface DeltaAuthTokenResult {
+  accCanisterId: string;
+  dAppIdentToken: string;
+}
+
+export interface DeltaVerifiedUser {
+  did: string;
+  username: string;
+  accCanisterId: string;
+  verified: boolean;
+  isSuperAdmin: boolean;
+  authStatus: 'verified';
+  authSource: 'delta_miniapp';
+  firstAuthenticatedAt: string;
+  lastAuthenticatedAt: string;
+  authCount: number;
+}
+
+export interface DeltaAuthRecord {
+  did: string;
+  username: string;
+  accCanisterId: string;
+  authStatus: 'verified';
+  authSource: 'delta_miniapp';
+  isSuperAdmin: boolean;
+  firstAuthenticatedAt: string;
+  lastAuthenticatedAt: string;
+  authCount: number;
+}

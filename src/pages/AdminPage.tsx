@@ -37,6 +37,7 @@ import { AdminSeriesManager } from '../components/admin/AdminSeriesManager';
 import {
   AdminRolesPanel,
   CommentsModerationPanel,
+  DeltaUsersAdminPanel,
   HeroBannersPanel,
   NotificationsPanel,
   SystemSettingsPanel,
@@ -130,7 +131,18 @@ export const AdminPage: React.FC<AdminPageProps> = ({
   onOpenAuth,
   onNotify,
 }) => {
-  const { user, adminRole, isSuperAdmin, isContentAdmin, isAnalyticsAdmin } = useAuth();
+  const {
+    user,
+    deltaUser,
+    isDeltaEnv,
+    adminRole,
+    isSuperAdmin,
+    isContentAdmin,
+    isAnalyticsAdmin,
+    canAccessAdminStudio,
+    effectiveDisplayName,
+  } = useAuth();
+  const hasAdminIdentity = Boolean(user || deltaUser);
   const { t, formatNumber } = useI18n();
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [loading, setLoading] = useState(true);
@@ -231,10 +243,11 @@ export const AdminPage: React.FC<AdminPageProps> = ({
   }, [section]);
 
   const loadAdminData = useCallback(async () => {
-    if (!isAnalyticsAdmin) return;
+    if (!canAccessAdminStudio) return;
     setLoading(true);
     try {
       await waitForPendingViewsReset();
+      const canQueryProtectedFirestore = Boolean(user);
       const [
         mv,
         sr,
@@ -252,20 +265,20 @@ export const AdminPage: React.FC<AdminPageProps> = ({
         vp,
         cf,
       ] = await Promise.all([
-        fetchMovies(true).catch(() => []),
-        fetchSeriesList(true).catch(() => []),
-        fetchAllSeasonsGroup(true).catch(() => []),
-        fetchAllEpisodesGroup(true).catch(() => []),
-        fetchVideos(true).catch(() => []),
-        fetchNews(true).catch(() => []),
-        fetchHeroBanners(true).catch(() => []),
-        fetchCategories(true).catch(() => []),
-        fetchGenres(true).catch(() => []),
-        fetchNotifications(true).catch(() => []),
-        fetchAnalyticsSessions().catch(() => []),
-        fetchAnalyticsSearchLogs().catch(() => []),
-        fetchContentViewsForAdmin().catch(() => []),
-        fetchVipPlans(true).catch(() => []),
+        fetchMovies(canQueryProtectedFirestore).catch(() => []),
+        fetchSeriesList(canQueryProtectedFirestore).catch(() => []),
+        fetchAllSeasonsGroup(canQueryProtectedFirestore).catch(() => []),
+        fetchAllEpisodesGroup(canQueryProtectedFirestore).catch(() => []),
+        fetchVideos(canQueryProtectedFirestore).catch(() => []),
+        fetchNews(canQueryProtectedFirestore).catch(() => []),
+        fetchHeroBanners(canQueryProtectedFirestore).catch(() => []),
+        fetchCategories(canQueryProtectedFirestore).catch(() => []),
+        fetchGenres(canQueryProtectedFirestore).catch(() => []),
+        fetchNotifications(canQueryProtectedFirestore).catch(() => []),
+        canQueryProtectedFirestore ? fetchAnalyticsSessions().catch(() => []) : Promise.resolve([]),
+        canQueryProtectedFirestore ? fetchAnalyticsSearchLogs().catch(() => []) : Promise.resolve([]),
+        canQueryProtectedFirestore ? fetchContentViewsForAdmin().catch(() => []) : Promise.resolve([]),
+        fetchVipPlans(canQueryProtectedFirestore).catch(() => []),
         fetchSystemConfig().catch(() => null),
       ]);
       setMovies(mv);
@@ -284,25 +297,25 @@ export const AdminPage: React.FC<AdminPageProps> = ({
       setVipPlans(vp);
       setConfig(cf);
 
-      if (isContentAdmin) {
+      if (canQueryProtectedFirestore && isContentAdmin) {
         const cm = await fetchAllCommentsForAdmin().catch(() => []);
         setComments(cm);
       }
-      if (isSuperAdmin) {
+      if (canQueryProtectedFirestore && isSuperAdmin) {
         const [us, ad] = await Promise.all([
           fetchAllUsers().catch(() => []),
           fetchAdmins().catch(() => []),
         ]);
         setUsers(us);
         setAdmins(ad);
-      } else {
+      } else if (canQueryProtectedFirestore) {
         const us = await fetchAllUsers().catch(() => []);
         setUsers(us);
       }
     } finally {
       setLoading(false);
     }
-  }, [isAnalyticsAdmin, isContentAdmin, isSuperAdmin]);
+  }, [canAccessAdminStudio, isContentAdmin, isSuperAdmin, user]);
 
   useEffect(() => {
     void loadAdminData();
@@ -345,6 +358,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({
       { id: 'notifications', label: t('admin.notifications'), icon: Bell, allowed: isContentAdmin },
       { id: 'comments', label: t('admin.comments'), icon: MessageSquare, allowed: isContentAdmin },
       { id: 'admins', label: t('admin.admins'), icon: Shield, allowed: isSuperAdmin },
+      { id: 'delta-users', label: t('admin.deltaUsers'), icon: Shield, allowed: isSuperAdmin },
       { id: 'vip', label: t('admin.vip'), icon: Crown, allowed: isSuperAdmin },
       { id: 'settings', label: t('admin.settings'), icon: Settings, allowed: isSuperAdmin },
     ];
@@ -442,8 +456,8 @@ export const AdminPage: React.FC<AdminPageProps> = ({
     };
   }, [episodes, movies, news, seriesList, sessions, videos]);
 
-  // Access gate (paired with server-side Firestore Security Rules)
-  if (!user || !isAnalyticsAdmin) {
+  // Access gate (paired with server-side verification & Firestore Security Rules)
+  if (!hasAdminIdentity || !canAccessAdminStudio) {
     return (
       <div className="min-h-screen bg-[#FFFFFF] dark:bg-[#0B0B0B] flex items-center justify-center p-6">
         <div className="max-w-md w-full rounded-xl border border-[#DDE4E0] dark:border-[#2A2A2A] bg-[#F4F6F5] dark:bg-[#181818] p-8 text-center space-y-4">
@@ -454,7 +468,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({
             {t('admin.unauthorizedBody')}
           </p>
           <div className="flex flex-wrap items-center justify-center gap-3 pt-2">
-            {!user && (
+            {!hasAdminIdentity && (
               <button
                 type="button"
                 onClick={onOpenAuth}
@@ -740,7 +754,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({
       setNSummary('');
       setNCover('');
       setNGallery([]);
-      setNAuthor(user.displayName || 'dFlix+ Editorial');
+      setNAuthor(effectiveDisplayName || 'dFlix+ Editorial');
       setNCat('Industry News');
       setNDate(new Date().toISOString().slice(0, 10));
       setNHtml('<p></p>');
@@ -850,7 +864,12 @@ export const AdminPage: React.FC<AdminPageProps> = ({
         </button>
       </div>
       <div className="px-4 py-3 border-b border-[#DDE4E0]/70 dark:border-[#2A2A2A]/70 text-xs">
-        <p className="font-semibold truncate">{user.displayName || user.email}</p>
+        <p className="font-semibold truncate">{effectiveDisplayName || user?.email}</p>
+        {isDeltaEnv && deltaUser && (
+          <p className="text-[10px] font-mono text-[#3A5448] dark:text-[#B3B3B3] truncate">
+            DID: {deltaUser.did}
+          </p>
+        )}
         <p className="text-[11px] text-[#FF7A00] font-semibold mt-0.5">{roleLabel}</p>
       </div>
       <nav className="flex-1 overflow-y-auto p-2.5 space-y-0.5">
@@ -1620,6 +1639,10 @@ export const AdminPage: React.FC<AdminPageProps> = ({
 
           {activeSection === 'admins' && isSuperAdmin && (
             <AdminRolesPanel admins={admins} users={users} onRefresh={loadAdminData} onNotify={onNotify} />
+          )}
+
+          {activeSection === 'delta-users' && isSuperAdmin && (
+            <DeltaUsersAdminPanel users={users} />
           )}
 
           {activeSection === 'vip' && isSuperAdmin && (

@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import express, { type Request, type Response } from 'express';
@@ -7,6 +8,552 @@ import { SUPPORTED_LANGUAGES, type SupportedLanguage } from './src/i18n/language
 
 const PORT = Number(process.env.PORT) || 3000;
 const IS_PROD = process.env.NODE_ENV === 'production';
+
+const DELTA_SUPER_ADMIN_DID = 'D2YU0FEB5P3R5';
+const DELTA_SUPER_ADMIN_USERNAME = 'Augastino';
+const FIREBASE_PROJECT_ID = 'empyrean-patrol-bvxch';
+const BOOTSTRAP_ADMIN_EMAILS = ['frank.gwaza.fg@gmail.com'];
+const DELTA_SESSION_TTL_MS = 12 * 60 * 60 * 1000;
+const EPHEMERAL_SESSION_SECRET = crypto.randomBytes(32).toString('hex');
+
+function getDeltaSessionSecret(): string {
+  const configured = (process.env.DELTA_SESSION_SECRET || '').trim();
+  return configured.length >= 16 ? configured : EPHEMERAL_SESSION_SECRET;
+}
+
+interface DeltaAuthRecord {
+  did: string;
+  username: string;
+  accCanisterId: string;
+  authStatus: 'verified';
+  authSource: 'delta_miniapp';
+  isSuperAdmin: boolean;
+  firstAuthenticatedAt: string;
+  lastAuthenticatedAt: string;
+  authCount: number;
+}
+
+interface DeltaSessionPayload {
+  did: string;
+  username: string;
+  accCanisterId: string;
+  isSuperAdmin: boolean;
+  iat: number;
+  exp: number;
+}
+
+const DELTA_RECORDS_FILE = (process.env.DELTA_RECORDS_FILE || '').trim();
+const deltaRecordsByDid = new Map<string, DeltaAuthRecord>();
+
+function loadDeltaRecordsFromDisk(): void {
+  if (!DELTA_RECORDS_FILE) return;
+  try {
+    if (!fs.existsSync(DELTA_RECORDS_FILE)) return;
+    const raw = fs.readFileSync(DELTA_RECORDS_FILE, 'utf8');
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return;
+    for (const item of parsed) {
+      if (item && typeof item.did === 'string' && item.did.trim()) {
+        const did = item.did.trim();
+        deltaRecordsByDid.set(did, {
+          did,
+          username: typeof item.username === 'string' && item.username.trim() ? item.username.trim().slice(0, 80) : did,
+          accCanisterId: typeof item.accCanisterId === 'string' ? item.accCanisterId.trim().slice(0, 200) : '',
+          authStatus: 'verified',
+          authSource: 'delta_miniapp',
+          isSuperAdmin: did === DELTA_SUPER_ADMIN_DID,
+          firstAuthenticatedAt:
+            typeof item.firstAuthenticatedAt === 'string' ? item.firstAuthenticatedAt : new Date().toISOString(),
+          lastAuthenticatedAt:
+            typeof item.lastAuthenticatedAt === 'string' ? item.lastAuthenticatedAt : new Date().toISOString(),
+          authCount: typeof item.authCount === 'number' && Number.isFinite(item.authCount) && item.authCount > 0 ? Math.floor(item.authCount) : 1,
+        });
+      }
+    }
+  } catch (err) {
+    console.error('Failed to load Delta auth records:', err instanceof Error ? err.message : String(err));
+  }
+}
+
+function saveDeltaRecordsToDisk(): void {
+  if (!DELTA_RECORDS_FILE) return;
+  try {
+    const dir = path.dirname(DELTA_RECORDS_FILE);
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
+    const tmpPath = `${DELTA_RECORDS_FILE}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify(Array.from(deltaRecordsByDid.values()), null, 2), 'utf8');
+    fs.renameSync(tmpPath, DELTA_RECORDS_FILE);
+  } catch (err) {
+    console.error('Failed to persist Delta auth records:', err instanceof Error ? err.message : String(err));
+  }
+}
+
+loadDeltaRecordsFromDisk();
+
+function upsertDeltaRecord(did: string, username: string, accCanisterId: string): DeltaAuthRecord {
+  const nowIso = new Date().toISOString();
+  const cleanDid = did.trim().slice(0, 128);
+  const cleanUsername = (username.trim() || (cleanDid === DELTA_SUPER_ADMIN_DID ? DELTA_SUPER_ADMIN_USERNAME : cleanDid)).slice(0, 80);
+  const cleanCanister = accCanisterId.trim().slice(0, 200);
+  const existing = deltaRecordsByDid.get(cleanDid);
+
+  const record: DeltaAuthRecord = existing
+    ? {
+        ...existing,
+        username: cleanUsername || existing.username,
+        accCanisterId: cleanCanister || existing.accCanisterId,
+        authStatus: 'verified',
+        authSource: 'delta_miniapp',
+        isSuperAdmin: cleanDid === DELTA_SUPER_ADMIN_DID,
+        lastAuthenticatedAt: nowIso,
+        authCount: existing.authCount + 1,
+      }
+    : {
+        did: cleanDid,
+        username: cleanUsername,
+        accCanisterId: cleanCanister,
+        authStatus: 'verified',
+        authSource: 'delta_miniapp',
+        isSuperAdmin: cleanDid === DELTA_SUPER_ADMIN_DID,
+        firstAuthenticatedAt: nowIso,
+        lastAuthenticatedAt: nowIso,
+        authCount: 1,
+      };
+
+  deltaRecordsByDid.set(cleanDid, record);
+  saveDeltaRecordsToDisk();
+  return record;
+}
+
+function base64UrlEncode(input: string | Buffer): string {
+  return Buffer.from(input).toString('base64url');
+}
+
+function base64UrlDecode(input: string): string {
+  return Buffer.from(input, 'base64url').toString('utf8');
+}
+
+function signDeltaSession(record: DeltaAuthRecord): string {
+  const now = Date.now();
+  const payload: DeltaSessionPayload = {
+    did: record.did,
+    username: record.username,
+    accCanisterId: record.accCanisterId,
+    isSuperAdmin: record.did === DELTA_SUPER_ADMIN_DID,
+    iat: now,
+    exp: now + DELTA_SESSION_TTL_MS,
+  };
+  const encodedPayload = base64UrlEncode(JSON.stringify(payload));
+  const signature = crypto
+    .createHmac('sha256', getDeltaSessionSecret())
+    .update(encodedPayload)
+    .digest('base64url');
+  return `${encodedPayload}.${signature}`;
+}
+
+function verifyDeltaSession(token: string): DeltaSessionPayload | null {
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [encodedPayload, providedSig] = parts;
+  if (!encodedPayload || !providedSig) return null;
+
+  const expectedSig = crypto
+    .createHmac('sha256', getDeltaSessionSecret())
+    .update(encodedPayload)
+    .digest('base64url');
+
+  const providedBuf = Buffer.from(providedSig, 'utf8');
+  const expectedBuf = Buffer.from(expectedSig, 'utf8');
+  if (providedBuf.length !== expectedBuf.length) return null;
+  if (!crypto.timingSafeEqual(providedBuf, expectedBuf)) return null;
+
+  try {
+    const payload = JSON.parse(base64UrlDecode(encodedPayload)) as Partial<DeltaSessionPayload>;
+    if (
+      typeof payload.did !== 'string' ||
+      !payload.did.trim() ||
+      typeof payload.exp !== 'number' ||
+      payload.exp <= Date.now()
+    ) {
+      return null;
+    }
+    return {
+      did: payload.did,
+      username: typeof payload.username === 'string' ? payload.username : payload.did,
+      accCanisterId: typeof payload.accCanisterId === 'string' ? payload.accCanisterId : '',
+      isSuperAdmin: payload.did === DELTA_SUPER_ADMIN_DID && payload.isSuperAdmin === true,
+      iat: typeof payload.iat === 'number' ? payload.iat : 0,
+      exp: payload.exp,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function isSafeHttpsVerificationUrl(rawUrl: string): URL | null {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'https:') return null;
+  const host = parsed.hostname.toLowerCase();
+  if (
+    !host ||
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.local') ||
+    host === '::1' ||
+    host.startsWith('fc') ||
+    host.startsWith('fd') ||
+    host.startsWith('fe80:')
+  ) {
+    return null;
+  }
+  const ipv4Match = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (ipv4Match) {
+    const [a, b] = [Number(ipv4Match[1]), Number(ipv4Match[2])];
+    if (
+      a === 0 ||
+      a === 10 ||
+      a === 127 ||
+      (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168)
+    ) {
+      return null;
+    }
+  }
+  return parsed;
+}
+
+let cachedGoogleCerts: { certs: Record<string, string>; expiresAt: number } | null = null;
+
+async function getGooglePublicCerts(): Promise<Record<string, string>> {
+  if (cachedGoogleCerts && cachedGoogleCerts.expiresAt > Date.now()) {
+    return cachedGoogleCerts.certs;
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8000);
+  try {
+    const resp = await fetch(
+      'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com',
+      { signal: controller.signal }
+    );
+    if (!resp.ok) {
+      throw new Error('Failed to fetch Firebase public certificates.');
+    }
+    const certs = (await resp.json()) as Record<string, string>;
+    const cc = resp.headers.get('cache-control') || '';
+    const maxAgeMatch = cc.match(/max-age=(\d+)/i);
+    const ttlMs = maxAgeMatch ? Math.max(60, Math.min(86400, Number(maxAgeMatch[1]))) * 1000 : 3600 * 1000;
+    cachedGoogleCerts = { certs, expiresAt: Date.now() + ttlMs };
+    return certs;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function verifyFirebaseSuperAdminToken(idToken: string): Promise<boolean> {
+  const parts = idToken.split('.');
+  if (parts.length !== 3) return false;
+  const [headerB64, payloadB64, sigB64] = parts;
+  if (!headerB64 || !payloadB64 || !sigB64) return false;
+
+  try {
+    const header = JSON.parse(base64UrlDecode(headerB64)) as { alg?: string; kid?: string };
+    if (header.alg !== 'RS256' || typeof header.kid !== 'string' || !header.kid) {
+      return false;
+    }
+    const certs = await getGooglePublicCerts();
+    const cert = certs[header.kid];
+    if (!cert) return false;
+
+    const verifier = crypto.createVerify('RSA-SHA256');
+    verifier.update(`${headerB64}.${payloadB64}`);
+    verifier.end();
+    const signatureValid = verifier.verify(cert, Buffer.from(sigB64, 'base64url'));
+    if (!signatureValid) return false;
+
+    const payload = JSON.parse(base64UrlDecode(payloadB64)) as {
+      aud?: string;
+      iss?: string;
+      sub?: string;
+      exp?: number;
+      iat?: number;
+      email?: string;
+      email_verified?: boolean;
+    };
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (payload.aud !== FIREBASE_PROJECT_ID) return false;
+    if (payload.iss !== `https://securetoken.google.com/${FIREBASE_PROJECT_ID}`) return false;
+    if (typeof payload.sub !== 'string' || !payload.sub.trim()) return false;
+    if (typeof payload.exp !== 'number' || payload.exp <= nowSec) return false;
+    if (typeof payload.iat === 'number' && payload.iat > nowSec + 300) return false;
+    if (payload.email_verified !== true) return false;
+    const email = typeof payload.email === 'string' ? payload.email.trim().toLowerCase() : '';
+    return BOOTSTRAP_ADMIN_EMAILS.includes(email);
+  } catch {
+    return false;
+  }
+}
+
+function extractBearerToken(req: Request): string {
+  const header = typeof req.headers.authorization === 'string' ? req.headers.authorization : '';
+  const match = header.match(/^Bearer\s+(.+)$/i);
+  return match ? match[1].trim() : '';
+}
+
+function isAllowedAuthOrigin(origin: string, allowedList: string[]): boolean {
+  if (!origin) return false;
+  if (allowedList.length > 0) {
+    return allowedList.includes(origin);
+  }
+  try {
+    const parsed = new URL(origin);
+    if (parsed.protocol === 'https:') return true;
+    if (
+      parsed.protocol === 'http:' &&
+      (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')
+    ) {
+      return true;
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
+async function handleDeltaAuth(req: Request, res: Response): Promise<void> {
+  const body = (req.body || {}) as {
+    accCanisterId?: unknown;
+    dAppIdentToken?: unknown;
+  };
+  const accCanisterId = typeof body.accCanisterId === 'string' ? body.accCanisterId.trim() : '';
+  const dAppIdentToken = typeof body.dAppIdentToken === 'string' ? body.dAppIdentToken.trim() : '';
+
+  if (
+    !accCanisterId ||
+    accCanisterId.length > 200 ||
+    !dAppIdentToken ||
+    dAppIdentToken.length > 8192
+  ) {
+    res.status(400).json({
+      verified: false,
+      error: 'Valid accCanisterId and dAppIdentToken fields are required.',
+    });
+    return;
+  }
+
+  const verifyUrlRaw = (process.env.DELTA_VERIFY_URL || '').trim();
+  if (!verifyUrlRaw) {
+    res.status(503).json({
+      verified: false,
+      verificationStatus: 'pending_verification_endpoint',
+      error:
+        'Delta server-side token verification endpoint is not configured yet. Configure DELTA_VERIFY_URL on the backend server to verify Delta identities.',
+    });
+    return;
+  }
+
+  const safeVerifyUrl = isSafeHttpsVerificationUrl(verifyUrlRaw);
+  if (!safeVerifyUrl) {
+    res.status(503).json({
+      verified: false,
+      verificationStatus: 'pending_verification_endpoint',
+      error: 'Configured DELTA_VERIFY_URL must be a valid public HTTPS endpoint.',
+    });
+    return;
+  }
+
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+  };
+  const verifyApiKey = (process.env.DELTA_VERIFY_API_KEY || '').trim();
+  if (verifyApiKey) {
+    headers.Authorization = `Bearer ${verifyApiKey}`;
+  }
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 10000);
+  let verifyResponse: globalThis.Response;
+  try {
+    verifyResponse = await fetch(safeVerifyUrl.toString(), {
+      method: 'POST',
+      headers,
+      redirect: 'error',
+      signal: controller.signal,
+      body: JSON.stringify({
+        accCanisterId,
+        dAppIdentToken,
+      }),
+    });
+  } catch {
+    res.status(502).json({
+      verified: false,
+      error: 'Unable to reach the official Delta identity verification service. Please retry.',
+    });
+    return;
+  } finally {
+    clearTimeout(timeout);
+  }
+
+  if (!verifyResponse.ok) {
+    res.status(401).json({
+      verified: false,
+      error: 'Delta identity token could not be verified.',
+    });
+    return;
+  }
+
+  let verifiedPayload: Record<string, unknown>;
+  try {
+    verifiedPayload = (await verifyResponse.json()) as Record<string, unknown>;
+  } catch {
+    res.status(502).json({
+      verified: false,
+      error: 'Invalid response received from the Delta identity verification service.',
+    });
+    return;
+  }
+
+  if (verifiedPayload.verified === false || verifiedPayload.valid === false || verifiedPayload.ok === false) {
+    res.status(401).json({
+      verified: false,
+      error: 'Delta identity token was rejected by the verification service.',
+    });
+    return;
+  }
+
+  const nestedData =
+    verifiedPayload.data && typeof verifiedPayload.data === 'object'
+      ? (verifiedPayload.data as Record<string, unknown>)
+      : null;
+  const nestedUser =
+    verifiedPayload.user && typeof verifiedPayload.user === 'object'
+      ? (verifiedPayload.user as Record<string, unknown>)
+      : null;
+  const nestedDataUser =
+    nestedData?.user && typeof nestedData.user === 'object'
+      ? (nestedData.user as Record<string, unknown>)
+      : null;
+
+  const extractString = (keys: string[]): string => {
+    const sources = [verifiedPayload, nestedData, nestedUser, nestedDataUser];
+    for (const src of sources) {
+      if (!src) continue;
+      for (const key of keys) {
+        const val = src[key];
+        if (typeof val === 'string' && val.trim()) {
+          return val.trim();
+        }
+      }
+    }
+    return '';
+  };
+
+  const verifiedDid = extractString(['did', 'DID', 'deltaDid', 'userId']);
+  const verifiedUsername = extractString(['username', 'userName', 'name', 'displayName']);
+
+  if (!verifiedDid || verifiedDid.length > 128) {
+    res.status(401).json({
+      verified: false,
+      error: 'Delta identity verification did not return a verified DID.',
+    });
+    return;
+  }
+
+  const record = upsertDeltaRecord(verifiedDid, verifiedUsername, accCanisterId);
+  const sessionToken = signDeltaSession(record);
+
+  res.json({
+    verified: true,
+    verificationStatus: 'verified',
+    sessionToken,
+    user: {
+      did: record.did,
+      username: record.username,
+      accCanisterId: record.accCanisterId,
+      verified: true,
+      isSuperAdmin: record.did === DELTA_SUPER_ADMIN_DID,
+      authStatus: record.authStatus,
+      authSource: record.authSource,
+      firstAuthenticatedAt: record.firstAuthenticatedAt,
+      lastAuthenticatedAt: record.lastAuthenticatedAt,
+      authCount: record.authCount,
+    },
+  });
+}
+
+function handleDeltaSession(req: Request, res: Response): void {
+  const token = extractBearerToken(req);
+  if (!token) {
+    res.status(401).json({ verified: false, error: 'Missing session token.' });
+    return;
+  }
+  const session = verifyDeltaSession(token);
+  if (!session) {
+    res.status(401).json({ verified: false, error: 'Invalid or expired Delta session.' });
+    return;
+  }
+  const record = deltaRecordsByDid.get(session.did);
+  res.json({
+    verified: true,
+    user: {
+      did: session.did,
+      username: record?.username || session.username,
+      accCanisterId: record?.accCanisterId || session.accCanisterId,
+      verified: true,
+      isSuperAdmin: session.did === DELTA_SUPER_ADMIN_DID && session.isSuperAdmin,
+      authStatus: 'verified',
+      authSource: 'delta_miniapp',
+      firstAuthenticatedAt: record?.firstAuthenticatedAt || new Date(session.iat).toISOString(),
+      lastAuthenticatedAt: record?.lastAuthenticatedAt || new Date(session.iat).toISOString(),
+      authCount: record?.authCount || 1,
+    },
+  });
+}
+
+async function handleAdminDeltaUsers(req: Request, res: Response): Promise<void> {
+  const token = extractBearerToken(req);
+  if (!token) {
+    res.status(401).json({ error: 'Administrator authentication is required.' });
+    return;
+  }
+
+  let authorized = false;
+  const deltaSession = verifyDeltaSession(token);
+  if (deltaSession) {
+    authorized =
+      deltaSession.did === DELTA_SUPER_ADMIN_DID && deltaSession.isSuperAdmin === true;
+  } else {
+    authorized = await verifyFirebaseSuperAdminToken(token);
+  }
+
+  if (!authorized) {
+    res.status(403).json({ error: 'Forbidden: Super Admin authorization required.' });
+    return;
+  }
+
+  const records = Array.from(deltaRecordsByDid.values())
+    .map((r) => ({
+      did: r.did,
+      username: r.username,
+      accCanisterId: r.accCanisterId,
+      authStatus: r.authStatus,
+      authSource: r.authSource,
+      isSuperAdmin: r.did === DELTA_SUPER_ADMIN_DID,
+      firstAuthenticatedAt: r.firstAuthenticatedAt,
+      lastAuthenticatedAt: r.lastAuthenticatedAt,
+      authCount: r.authCount,
+    }))
+    .sort((a, b) => b.lastAuthenticatedAt.localeCompare(a.lastAuthenticatedAt));
+
+  res.json({ records });
+}
 
 const SUPPORTED_LANGUAGE_MAP = new Map<string, SupportedLanguage>(
   SUPPORTED_LANGUAGES.map((lang) => [lang.code, lang])
@@ -603,22 +1150,35 @@ async function startServer(): Promise<void> {
   app.use(express.json({ limit: '512kb' }));
 
   app.use('/api', (req, res, next) => {
-    const allowedOrigins = (process.env.ALLOWED_ORIGINS || '').trim();
+    const allowedOriginsRaw = (process.env.ALLOWED_ORIGINS || '').trim();
+    const allowedList = allowedOriginsRaw
+      ? allowedOriginsRaw
+          .split(',')
+          .map((o) => o.trim())
+          .filter(Boolean)
+      : [];
     const requestOrigin = typeof req.headers.origin === 'string' ? req.headers.origin : '';
-    if (!allowedOrigins) {
-      res.setHeader('Access-Control-Allow-Origin', '*');
-    } else {
-      const list = allowedOrigins
-        .split(',')
-        .map((o) => o.trim())
-        .filter(Boolean);
-      if (requestOrigin && list.includes(requestOrigin)) {
+    const isAuthScopedPath =
+      req.path.startsWith('/delta') || req.path.startsWith('/admin');
+
+    if (isAuthScopedPath) {
+      if (requestOrigin && isAllowedAuthOrigin(requestOrigin, allowedList)) {
         res.setHeader('Access-Control-Allow-Origin', requestOrigin);
         res.setHeader('Vary', 'Origin');
       }
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+    } else if (allowedList.length === 0) {
+      res.setHeader('Access-Control-Allow-Origin', '*');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+    } else {
+      if (requestOrigin && allowedList.includes(requestOrigin)) {
+        res.setHeader('Access-Control-Allow-Origin', requestOrigin);
+        res.setHeader('Vary', 'Origin');
+      }
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
     }
+
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
     res.setHeader('Access-Control-Max-Age', '86400');
     if (req.method === 'OPTIONS') {
       res.status(204).end();
@@ -629,6 +1189,18 @@ async function startServer(): Promise<void> {
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true });
+  });
+
+  app.post('/api/delta/auth', (req, res) => {
+    void handleDeltaAuth(req, res);
+  });
+
+  app.get('/api/delta/session', (req, res) => {
+    handleDeltaSession(req, res);
+  });
+
+  app.get('/api/admin/delta-users', (req, res) => {
+    void handleAdminDeltaUsers(req, res);
   });
 
   app.post('/api/translate-article', (req, res) => {

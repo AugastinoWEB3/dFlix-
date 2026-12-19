@@ -11,7 +11,20 @@ import {
 } from '../lib/firebase';
 import { clampString, safeUrl } from '../lib/sanitize';
 import { ensureAnalyticsSession } from '../services/firestoreService';
-import type { AdminRole, NotificationCategoryPreferences, ThemeMode, UserProfile } from '../types';
+import {
+  isDeltaEnvironment,
+  requestDeltaIdentToken,
+  verifyDeltaTokenWithBackend,
+} from '../services/deltaAuthService';
+import {
+  DELTA_SUPER_ADMIN_DID,
+  type AdminRole,
+  type DeltaAuthState,
+  type DeltaVerifiedUser,
+  type NotificationCategoryPreferences,
+  type ThemeMode,
+  type UserProfile,
+} from '../types';
 import { useTheme } from './ThemeContext';
 import { useI18n } from '../i18n/i18nContext';
 
@@ -59,6 +72,17 @@ interface AuthContextValue {
   isAnalyticsAdmin: boolean;
   isSigningIn: boolean;
   authError: string | null;
+  isDeltaEnv: boolean;
+  deltaUser: DeltaVerifiedUser | null;
+  deltaAuthState: DeltaAuthState;
+  deltaAuthError: string | null;
+  deltaAuthAttempted: boolean;
+  isDeltaSuperAdmin: boolean;
+  canAccessAdminStudio: boolean;
+  effectiveDisplayName: string;
+  effectiveUserId: string | null;
+  startDeltaAuth: () => Promise<void>;
+  getAdminBearerToken: () => Promise<string | null>;
   signInWithGoogle: () => Promise<void>;
   logout: () => Promise<void>;
   updateProfilePreferences: (patch: ProfilePreferencePatch) => Promise<void>;
@@ -77,8 +101,33 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [isSigningIn, setIsSigningIn] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
 
+  // Delta Mini App environment state (tokens held in memory only, never localStorage)
+  const [isDeltaEnv, setIsDeltaEnv] = useState<boolean>(() => isDeltaEnvironment());
+  const [deltaUser, setDeltaUser] = useState<DeltaVerifiedUser | null>(null);
+  const [deltaAuthState, setDeltaAuthState] = useState<DeltaAuthState>('idle');
+  const [deltaAuthError, setDeltaAuthError] = useState<string | null>(null);
+  const [deltaAuthAttempted, setDeltaAuthAttempted] = useState(false);
+  const deltaSessionTokenRef = useRef<string | null>(null);
+  const deltaAuthInFlightRef = useRef(false);
+
   const { theme, setTheme } = useTheme();
   const { language, setLanguage } = useI18n();
+
+  useEffect(() => {
+    if (isDeltaEnv) return;
+    const detected = isDeltaEnvironment();
+    if (detected) {
+      setIsDeltaEnv(true);
+      return;
+    }
+    // Re-check briefly in case the Delta WebView injects window.delta right after initial script parse
+    const timer = window.setTimeout(() => {
+      if (isDeltaEnvironment()) {
+        setIsDeltaEnv(true);
+      }
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [isDeltaEnv]);
 
   const resolveAdminRole = useCallback(async (fbUser: User): Promise<AdminRole | null> => {
     if (!fbUser.emailVerified) return null;
@@ -201,6 +250,74 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     return unsub;
   }, [syncUserDocument]);
 
+  const startDeltaAuth = useCallback(async () => {
+    if (deltaAuthInFlightRef.current) return;
+    if (!isDeltaEnvironment()) {
+      setIsDeltaEnv(false);
+      return;
+    }
+    setIsDeltaEnv(true);
+    setDeltaAuthAttempted(true);
+    deltaAuthInFlightRef.current = true;
+    setDeltaAuthState('authenticating');
+    setDeltaAuthError(null);
+    deltaSessionTokenRef.current = null;
+
+    try {
+      const tokenResult = await requestDeltaIdentToken();
+      if (!tokenResult) {
+        setDeltaUser(null);
+        setDeltaAuthState('cancelled');
+        setDeltaAuthError('Delta sign-in was cancelled or returned no identity token. Tap Retry to sign in.');
+        return;
+      }
+
+      const verification = await verifyDeltaTokenWithBackend(tokenResult);
+      if (verification.status === 'verified') {
+        deltaSessionTokenRef.current = verification.sessionToken;
+        setDeltaUser(verification.user);
+        setDeltaAuthState('authenticated');
+        setDeltaAuthError(null);
+      } else if (verification.status === 'unverified') {
+        setDeltaUser(null);
+        setDeltaAuthState('unverified');
+        setDeltaAuthError(verification.message);
+      } else {
+        setDeltaUser(null);
+        setDeltaAuthState('error');
+        setDeltaAuthError(verification.message);
+      }
+    } catch {
+      setDeltaUser(null);
+      setDeltaAuthState('error');
+      setDeltaAuthError('Unable to complete Delta sign-in right now. Please try again.');
+    } finally {
+      deltaAuthInFlightRef.current = false;
+    }
+  }, []);
+
+  const getAdminBearerToken = useCallback(async (): Promise<string | null> => {
+    if (isDeltaEnv) {
+      if (
+        deltaUser?.verified === true &&
+        deltaUser.did === DELTA_SUPER_ADMIN_DID &&
+        deltaUser.isSuperAdmin === true &&
+        deltaSessionTokenRef.current
+      ) {
+        return deltaSessionTokenRef.current;
+      }
+      return null;
+    }
+    if (user && user.emailVerified) {
+      try {
+        return await user.getIdToken();
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }, [deltaUser, isDeltaEnv, user]);
+
   const signInWithGoogle = useCallback(async () => {
     setIsSigningIn(true);
     setAuthError(null);
@@ -217,7 +334,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   }, []);
 
   const logout = useCallback(async () => {
-    await signOut(auth);
+    deltaSessionTokenRef.current = null;
+    setDeltaUser(null);
+    setDeltaAuthState('idle');
+    setDeltaAuthError(null);
+    if (auth.currentUser) {
+      await signOut(auth);
+    }
     setProfile(null);
     setAdminRole(null);
   }, []);
@@ -288,32 +411,83 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setAdminRole(role);
   }, [resolveAdminRole, user]);
 
+  const isDeltaSuperAdmin = Boolean(
+    isDeltaEnv &&
+      deltaUser?.verified === true &&
+      deltaUser.did === DELTA_SUPER_ADMIN_DID &&
+      deltaUser.isSuperAdmin === true
+  );
+
+  // Inside Delta Mini App, Admin Studio access is restricted strictly to verified DID D2YU0FEB5P3R5.
+  // On ordinary web link, existing Firebase email/role-based admin authorization is preserved identically.
+  const effectiveIsSuperAdmin = isDeltaEnv ? isDeltaSuperAdmin : adminRole === 'super_admin';
+  const effectiveIsContentAdmin = isDeltaEnv
+    ? isDeltaSuperAdmin
+    : adminRole === 'super_admin' || adminRole === 'content_admin';
+  const effectiveIsAnalyticsAdmin = isDeltaEnv
+    ? isDeltaSuperAdmin
+    : adminRole === 'super_admin' || adminRole === 'content_admin' || adminRole === 'analytics_admin';
+  const effectiveAdminRole: AdminRole | null = isDeltaEnv
+    ? isDeltaSuperAdmin
+      ? 'super_admin'
+      : null
+    : adminRole;
+  const effectiveDisplayName = isDeltaEnv
+    ? deltaUser?.username || profile?.displayName || user?.displayName || 'Delta Member'
+    : profile?.displayName || user?.displayName || 'Member';
+  const effectiveUserId = isDeltaEnv
+    ? deltaUser?.did || user?.uid || null
+    : user?.uid || null;
+
   const value = useMemo<AuthContextValue>(
     () => ({
       user,
       profile,
       authReady,
-      adminRole,
-      isSuperAdmin: adminRole === 'super_admin',
-      isContentAdmin: adminRole === 'super_admin' || adminRole === 'content_admin',
-      isAnalyticsAdmin:
-        adminRole === 'super_admin' || adminRole === 'content_admin' || adminRole === 'analytics_admin',
+      adminRole: effectiveAdminRole,
+      isSuperAdmin: effectiveIsSuperAdmin,
+      isContentAdmin: effectiveIsContentAdmin,
+      isAnalyticsAdmin: effectiveIsAnalyticsAdmin,
       isSigningIn,
       authError,
+      isDeltaEnv,
+      deltaUser,
+      deltaAuthState,
+      deltaAuthError,
+      deltaAuthAttempted,
+      isDeltaSuperAdmin,
+      canAccessAdminStudio: effectiveIsAnalyticsAdmin,
+      effectiveDisplayName,
+      effectiveUserId,
+      startDeltaAuth,
+      getAdminBearerToken,
       signInWithGoogle,
       logout,
       updateProfilePreferences,
       refreshProfile,
     }),
     [
-      adminRole,
       authError,
       authReady,
+      deltaAuthAttempted,
+      deltaAuthError,
+      deltaAuthState,
+      deltaUser,
+      effectiveAdminRole,
+      effectiveDisplayName,
+      effectiveIsAnalyticsAdmin,
+      effectiveIsContentAdmin,
+      effectiveIsSuperAdmin,
+      effectiveUserId,
+      getAdminBearerToken,
+      isDeltaEnv,
+      isDeltaSuperAdmin,
       isSigningIn,
       logout,
       profile,
       refreshProfile,
       signInWithGoogle,
+      startDeltaAuth,
       updateProfilePreferences,
       user,
     ]

@@ -50,7 +50,7 @@ export const CommentsSection: React.FC<CommentsSectionProps> = ({
   onLikeChanged,
   onRequireAuth,
 }) => {
-  const { user, profile, isContentAdmin } = useAuth();
+  const { user, profile, isContentAdmin, isDeltaEnv, deltaUser } = useAuth();
   const { t, formatDate, languages } = useI18n();
   const [comments, setComments] = useState<CommentItem[]>([]);
   const [loading, setLoading] = useState(true);
@@ -379,7 +379,11 @@ export const CommentsSection: React.FC<CommentsSectionProps> = ({
         contentId,
         parentId,
         body: text,
-        authorName: profile?.displayName || user.displayName || 'dFlix+ Member',
+        authorName:
+          (isDeltaEnv && deltaUser?.username) ||
+          profile?.displayName ||
+          user.displayName ||
+          'dFlix+ Member',
         authorPhotoUrl: profile?.photoURL || user.photoURL || '',
       });
       if (parentId) {
@@ -807,6 +811,12 @@ export const CommentsSection: React.FC<CommentsSectionProps> = ({
             </button>
           </div>
         </form>
+      ) : isDeltaEnv && deltaUser ? (
+        <div className="mb-6 p-4 rounded-lg border border-[#DDE4E0] dark:border-[#2A2A2A] bg-[#F4F6F5] dark:bg-[#181818] text-xs text-[#3A5448] dark:text-[#B3B3B3] leading-relaxed">
+          Signed in with Delta Account as{' '}
+          <span className="font-semibold text-[#081F16] dark:text-white">{deltaUser.username}</span>.
+          Posting new comments is temporarily unavailable until Delta-to-cloud session bridging is enabled.
+        </div>
       ) : (
         <div className="mb-6 p-4 rounded-lg border border-[#DDE4E0] dark:border-[#2A2A2A] bg-[#F4F6F5] dark:bg-[#181818] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <p className="text-sm text-[#3A5448] dark:text-[#B3B3B3]">{t('detail.signInToInteract')}</p>

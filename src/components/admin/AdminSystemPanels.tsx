@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ArrowDown,
   ArrowUp,
@@ -10,6 +10,7 @@ import {
   Image as ImageIcon,
   MessageSquare,
   Plus,
+  RefreshCw,
   Send,
   Shield,
   ShieldAlert,
@@ -40,6 +41,8 @@ import {
   saveVipPlan,
   updateUserVipByAdmin,
 } from '../../services/firestoreService';
+import { fetchDeltaUsersForAdmin } from '../../services/deltaAuthService';
+import { useAuth } from '../../context/AuthContext';
 import { useI18n } from '../../i18n/i18nContext';
 import type {
   AdminRecord,
@@ -47,6 +50,7 @@ import type {
   CategoryItem,
   CommentItem,
   ContentStatus,
+  DeltaAuthRecord,
   GenreItem,
   HeroBanner,
   Movie,
@@ -1474,6 +1478,180 @@ export const SystemSettingsPanel: React.FC<{
           {saving ? t('action.saving') : t('action.save')}
         </button>
       </form>
+    </div>
+  );
+};
+
+// =============================================================================
+// DELTA AUTHENTICATION RECORDS (SUPER ADMIN ONLY)
+// =============================================================================
+export const DeltaUsersAdminPanel: React.FC<{
+  users: UserProfile[];
+}> = ({ users }) => {
+  const { getAdminBearerToken, isSuperAdmin } = useAuth();
+  const { t, formatDate } = useI18n();
+  const [records, setRecords] = useState<DeltaAuthRecord[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+
+  const loadRecords = useCallback(async () => {
+    if (!isSuperAdmin) return;
+    setLoading(true);
+    setError(null);
+    try {
+      const token = await getAdminBearerToken();
+      if (!token) {
+        setError('Administrator authorization token is unavailable. Please sign in again.');
+        setRecords([]);
+        return;
+      }
+      const data = await fetchDeltaUsersForAdmin(token);
+      setRecords(data);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to load Delta authentication records.');
+      setRecords([]);
+    } finally {
+      setLoading(false);
+    }
+  }, [getAdminBearerToken, isSuperAdmin]);
+
+  useEffect(() => {
+    void loadRecords();
+  }, [loadRecords]);
+
+  const formatIsoDateTime = (iso: string) => {
+    if (!iso) return '—';
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return iso;
+    return `${formatDate(d)} ${d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
+  };
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h2 className="font-display text-2xl font-bold">{t('admin.deltaUsers')}</h2>
+          <p className="text-xs text-[#3A5448] dark:text-[#B3B3B3]">
+            Verified Delta Mini App authentication records, deduplicated by DID. Raw authentication tokens are never stored or displayed.
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={() => void loadRecords()}
+          disabled={loading}
+          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[#DDE4E0] dark:border-[#2A2A2A] hover:border-[#FF7A00] text-xs font-semibold disabled:opacity-50"
+        >
+          <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+          Refresh
+        </button>
+      </div>
+
+      {/* Delta Mini App Users */}
+      <div className="rounded-xl border border-[#DDE4E0] dark:border-[#2A2A2A] bg-[#FFFFFF] dark:bg-[#181818] overflow-hidden">
+        <div className="px-4 py-3 border-b border-[#DDE4E0] dark:border-[#2A2A2A] flex items-center justify-between">
+          <span className="font-display text-sm font-bold">
+            Delta Mini App Users ({records.length})
+          </span>
+          <span className="text-[11px] font-mono text-[#FF7A00]">
+            Source: Delta Ecosystem SDK
+          </span>
+        </div>
+
+        {error && (
+          <div className="m-4 p-3 rounded-lg bg-red-500/10 border border-red-500/30 text-xs text-red-600 dark:text-red-300">
+            {error}
+          </div>
+        )}
+
+        <div className="overflow-x-auto">
+          <table className="w-full text-xs">
+            <thead className="bg-[#F4F6F5] dark:bg-[#111111] text-[#3A5448] dark:text-[#B3B3B3]">
+              <tr>
+                <th className="px-4 py-2.5 text-start font-semibold">Username</th>
+                <th className="px-4 py-2.5 text-start font-semibold">Verified DID</th>
+                <th className="px-4 py-2.5 text-start font-semibold">Auth Source</th>
+                <th className="px-4 py-2.5 text-start font-semibold">Status</th>
+                <th className="px-4 py-2.5 text-start font-semibold">First Auth</th>
+                <th className="px-4 py-2.5 text-start font-semibold">Last Auth</th>
+                <th className="px-4 py-2.5 text-end font-semibold">Count</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-[#DDE4E0] dark:divide-[#2A2A2A]/70">
+              {loading ? (
+                <tr>
+                  <td colSpan={7} className="px-4 py-8 text-center text-[#3A5448] dark:text-[#B3B3B3]">
+                    Loading Delta authentication records...
+                  </td>
+                </tr>
+              ) : records.length === 0 ? (
+                <tr>
+                  <td colSpan={7} className="px-4 py-8 text-center text-[#3A5448] dark:text-[#B3B3B3]">
+                    No verified Delta Mini App authentications recorded yet.
+                  </td>
+                </tr>
+              ) : (
+                records.map((rec) => (
+                  <tr key={rec.did} className="hover:bg-[#F4F6F5]/60 dark:hover:bg-[#202020]/40">
+                    <td className="px-4 py-3 font-semibold whitespace-nowrap">
+                      {rec.username}
+                      {rec.isSuperAdmin && (
+                        <span className="ms-2 text-[10px] font-semibold uppercase tracking-wider text-[#FF7A00]">
+                          Super Admin
+                        </span>
+                      )}
+                    </td>
+                    <td className="px-4 py-3 font-mono whitespace-nowrap">{rec.did}</td>
+                    <td className="px-4 py-3 whitespace-nowrap">Delta Mini App</td>
+                    <td className="px-4 py-3 whitespace-nowrap text-green-600 dark:text-green-400 font-semibold">
+                      Verified
+                    </td>
+                    <td className="px-4 py-3 whitespace-nowrap tabular-nums">
+                      {formatIsoDateTime(rec.firstAuthenticatedAt)}
+                    </td>
+                    <td className="px-4 py-3 whitespace-nowrap tabular-nums">
+                      {formatIsoDateTime(rec.lastAuthenticatedAt)}
+                    </td>
+                    <td className="px-4 py-3 text-end font-mono tabular-nums font-semibold">
+                      {rec.authCount}
+                    </td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      {/* Ordinary Web App Users (Firebase / Google) */}
+      <div className="rounded-xl border border-[#DDE4E0] dark:border-[#2A2A2A] bg-[#FFFFFF] dark:bg-[#181818] overflow-hidden">
+        <div className="px-4 py-3 border-b border-[#DDE4E0] dark:border-[#2A2A2A] flex items-center justify-between">
+          <span className="font-display text-sm font-bold">
+            Web App Users — Firebase / Google ({users.length})
+          </span>
+          <span className="text-[11px] font-mono text-[#3A5448] dark:text-[#B3B3B3]">
+            Source: Web Browser
+          </span>
+        </div>
+        <div className="divide-y divide-[#DDE4E0] dark:divide-[#2A2A2A]/70">
+          {users.length === 0 ? (
+            <p className="p-6 text-center text-xs text-[#3A5448] dark:text-[#B3B3B3]">
+              No Web App user records loaded.
+            </p>
+          ) : (
+            users.map((u) => (
+              <div key={u.uid} className="px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+                <div className="min-w-0">
+                  <p className="font-semibold truncate">{u.displayName || u.username || 'Member'}</p>
+                  <p className="text-[11px] text-[#3A5448] dark:text-[#B3B3B3] truncate">{u.email}</p>
+                </div>
+                <span className="text-[11px] font-mono text-[#3A5448] dark:text-[#B3B3B3]">
+                  {u.authProvider || 'google'}
+                </span>
+              </div>
+            ))
+          )}
+        </div>
+      </div>
     </div>
   );
 };

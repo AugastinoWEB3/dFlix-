@@ -266,6 +266,7 @@ export const enDict = {
   'admin.notifications': 'Notifications',
   'admin.comments': 'Moderation',
   'admin.admins': 'Admin Roles',
+  'admin.deltaUsers': 'Delta Auth Records',
   'admin.vip': 'VIP Plans',
   'admin.settings': 'System Settings',
   'admin.roleSuper': 'Super Admin',

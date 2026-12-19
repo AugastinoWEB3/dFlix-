@@ -867,7 +867,16 @@ export const SettingsPage: React.FC<{
   onOpenAuth: () => void;
   onNotify: (msg: string) => void;
 }> = ({ initialTab = 'account', onRefreshHistory, onNavigate, onOpenAuth, onNotify }) => {
-  const { user, profile, adminRole, isAnalyticsAdmin, logout, updateProfilePreferences } = useAuth();
+  const {
+    user,
+    profile,
+    adminRole,
+    canAccessAdminStudio,
+    isDeltaEnv,
+    deltaUser,
+    logout,
+    updateProfilePreferences,
+  } = useAuth();
   const { theme, setTheme } = useTheme();
   const { t, language, languages, setLanguage } = useI18n();
 
@@ -956,7 +965,7 @@ export const SettingsPage: React.FC<{
               </button>
             );
           })}
-          {isAnalyticsAdmin && (
+          {canAccessAdminStudio && (
             <button
               type="button"
               onClick={() => onNavigate({ page: 'admin', section: 'overview' })}
@@ -966,7 +975,7 @@ export const SettingsPage: React.FC<{
               {t('admin.title')}
             </button>
           )}
-          {user && (
+          {(user || deltaUser) && (
             <button
               type="button"
               onClick={() => void logout()}
@@ -980,7 +989,39 @@ export const SettingsPage: React.FC<{
 
         <section className="min-w-0 max-w-3xl space-y-6">
           {activeTab === 'account' && (
-            user ? (
+            isDeltaEnv && deltaUser && !user ? (
+              <div className="space-y-5 rounded-xl border border-[#DDE4E0] dark:border-[#2A2A2A] bg-[#FFFFFF] dark:bg-[#181818] p-6">
+                <div className="flex items-center gap-4 pb-5 border-b border-[#DDE4E0] dark:border-[#2A2A2A]/70">
+                  <span className="w-16 h-16 rounded-full bg-[#123D2A] dark:bg-[#202020] text-white text-xl font-bold flex items-center justify-center border-2 border-[#FF7A00]">
+                    {(deltaUser.username || deltaUser.did || 'D').charAt(0).toUpperCase()}
+                  </span>
+                  <div className="min-w-0">
+                    <h2 className="font-display text-xl font-bold truncate">{deltaUser.username}</h2>
+                    <p className="text-xs font-mono text-[#3A5448] dark:text-[#B3B3B3] truncate">
+                      DID: {deltaUser.did}
+                    </p>
+                    <p className="text-xs text-green-600 dark:text-green-400 mt-0.5 font-semibold">
+                      Verified Delta Account
+                      {deltaUser.isSuperAdmin ? ' · Super Admin' : ''}
+                    </p>
+                  </div>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
+                  <div className="p-3.5 rounded-lg border border-[#DDE4E0] dark:border-[#2A2A2A] bg-[#F4F6F5] dark:bg-[#111111]">
+                    <p className="text-[#3A5448] dark:text-[#B3B3B3] font-medium">Delta Username</p>
+                    <p className="mt-1 font-semibold text-sm">{deltaUser.username}</p>
+                  </div>
+                  <div className="p-3.5 rounded-lg border border-[#DDE4E0] dark:border-[#2A2A2A] bg-[#F4F6F5] dark:bg-[#111111]">
+                    <p className="text-[#3A5448] dark:text-[#B3B3B3] font-medium">Authentication Source</p>
+                    <p className="mt-1 font-semibold text-sm">Delta Mini App</p>
+                  </div>
+                  <div className="p-3.5 rounded-lg border border-[#DDE4E0] dark:border-[#2A2A2A] bg-[#F4F6F5] dark:bg-[#111111] sm:col-span-2">
+                    <p className="text-[#3A5448] dark:text-[#B3B3B3] font-medium">Verified DID</p>
+                    <p className="mt-1 font-mono text-xs break-all">{deltaUser.did}</p>
+                  </div>
+                </div>
+              </div>
+            ) : user ? (
               <form onSubmit={(e) => void handleSaveProfile(e)} className="space-y-5">
                 <div className="flex items-center gap-4 pb-5 border-b border-[#DDE4E0] dark:border-[#2A2A2A]/70">
                   {photoURL ? (

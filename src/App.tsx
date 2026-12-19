@@ -78,6 +78,7 @@ const VALID_ADMIN_SECTIONS = new Set<AdminSection>([
   'notifications',
   'comments',
   'admins',
+  'delta-users',
   'vip',
   'settings',
 ]);
@@ -171,10 +172,22 @@ function parseHashToRoute(hash: string): AppRoute {
 }
 
 const AppShell: React.FC = () => {
-  const { user, profile, authReady, isContentAdmin, isSuperAdmin } = useAuth();
+  const {
+    user,
+    profile,
+    authReady,
+    isContentAdmin,
+    isSuperAdmin,
+    isDeltaEnv,
+    deltaAuthState,
+    deltaAuthError,
+    deltaAuthAttempted,
+    startDeltaAuth,
+  } = useAuth();
   const { t } = useI18n();
 
   const [splashVisible, setSplashVisible] = useState(true);
+  const [deltaBannerDismissed, setDeltaBannerDismissed] = useState(false);
   const [route, setRoute] = useState<AppRoute>(() => parseHashToRoute(window.location.hash));
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
@@ -414,6 +427,14 @@ const AppShell: React.FC = () => {
       if (finishTimer !== null) window.clearTimeout(finishTimer);
     };
   }, [splashVisible, startupError, startupAttempt]);
+
+  // Start Delta Authentication strictly AFTER the initial loading screen completes.
+  useEffect(() => {
+    if (splashVisible || !initialBootDoneRef.current) return;
+    if (!isDeltaEnv || deltaAuthAttempted) return;
+    setDeltaBannerDismissed(false);
+    void startDeltaAuth();
+  }, [deltaAuthAttempted, isDeltaEnv, splashVisible, startDeltaAuth]);
 
   // Sync browser hash navigation (refresh / back / forward / shared links)
   useEffect(() => {
@@ -778,6 +799,54 @@ const AppShell: React.FC = () => {
     [readNotificationIds, user, visibleNotifications]
   );
 
+  const showDeltaRetryBanner =
+    isDeltaEnv &&
+    !deltaBannerDismissed &&
+    (deltaAuthState === 'cancelled' ||
+      deltaAuthState === 'unverified' ||
+      deltaAuthState === 'error');
+
+  const deltaBannerEl = showDeltaRetryBanner ? (
+    <div
+      role="status"
+      aria-live="polite"
+      className="fixed bottom-20 md:bottom-6 start-4 end-4 sm:start-6 sm:end-auto sm:max-w-md z-[65] flex items-start gap-3 px-4 py-3 rounded-xl bg-[#181818] text-white border border-[#FF7A00]/60 shadow-2xl text-xs"
+    >
+      <div className="flex-1 min-w-0">
+        <p className="font-semibold text-[#FF7A00]">
+          {deltaAuthState === 'unverified'
+            ? 'Delta verification pending'
+            : deltaAuthState === 'cancelled'
+              ? 'Delta sign-in cancelled'
+              : 'Delta sign-in unavailable'}
+        </p>
+        <p className="mt-0.5 text-white/80 leading-relaxed">
+          {deltaAuthError || 'Unable to verify your Delta Account right now.'}
+        </p>
+      </div>
+      <div className="flex items-center gap-1.5 shrink-0">
+        <button
+          type="button"
+          onClick={() => {
+            setDeltaBannerDismissed(false);
+            void startDeltaAuth();
+          }}
+          className="px-2.5 py-1.5 rounded-lg bg-[#FF7A00] hover:bg-[#E56D00] text-white font-semibold"
+        >
+          Retry
+        </button>
+        <button
+          type="button"
+          onClick={() => setDeltaBannerDismissed(true)}
+          className="p-1 text-white/60 hover:text-white"
+          aria-label="Dismiss"
+        >
+          <X className="w-3.5 h-3.5" />
+        </button>
+      </div>
+    </div>
+  ) : null;
+
   const toastEl = toast ? (
     <div
       role="status"
@@ -1045,6 +1114,7 @@ const AppShell: React.FC = () => {
       </Layout>
 
       <AuthModal open={authModalOpen} onClose={() => setAuthModalOpen(false)} />
+      {deltaBannerEl}
       {toastEl}
     </>
   );
