@@ -1,6 +1,9 @@
+import { safeAvatarUrl } from '../lib/sanitize';
 import type {
+  CommentItem,
   DeltaAuthRecord,
   DeltaAuthTokenResult,
+  DeltaCloudBridgeMode,
   DeltaIdentityToken,
   DeltaVerifiedUser,
 } from '../types';
@@ -18,7 +21,8 @@ declare global {
         | null
         | undefined
       >;
-      getDAppAcctInfo?: (dAppIdentToken: DeltaIdentityToken) => Promise<unknown>;
+      getDAppAcctInfo?: (dAppIdentToken?: DeltaIdentityToken) => Promise<unknown>;
+      listAvatarNickname?: (dids: string[]) => Promise<unknown>;
       languageCode?: string | (() => Promise<string>);
       toast?: (content: string) => void;
     };
@@ -144,10 +148,78 @@ export async function requestDeltaIdentToken(): Promise<DeltaAuthTokenResult | n
   };
 }
 
+/**
+ * Calls the official Delta SDK `window.delta.getDAppAcctInfo()` to retrieve
+ * account details (`balance`, `uid`) for the verified user.
+ * Never throws or clears the verified identity if temporarily unavailable.
+ */
+export async function fetchDeltaAccountInfo(
+  dAppIdentToken: DeltaIdentityToken
+): Promise<{ uid?: string; balance?: string } | null> {
+  if (typeof window === 'undefined' || typeof window.delta?.getDAppAcctInfo !== 'function') {
+    return null;
+  }
+  try {
+    const raw = await window.delta.getDAppAcctInfo(dAppIdentToken);
+    if (!raw || typeof raw !== 'object') return null;
+    const rec = raw as Record<string, unknown>;
+    const uidRaw = rec.uid;
+    const balRaw = rec.balance;
+    const uid =
+      typeof uidRaw === 'number' || typeof uidRaw === 'bigint' || typeof uidRaw === 'string'
+        ? String(uidRaw).trim()
+        : undefined;
+    const balance =
+      typeof balRaw === 'number' || typeof balRaw === 'bigint' || typeof balRaw === 'string'
+        ? String(balRaw).trim()
+        : undefined;
+    return {
+      ...(uid && uid !== '0' ? { uid } : {}),
+      ...(balance !== undefined && balance !== '' ? { balance } : {}),
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Calls the official Delta SDK `window.delta.listAvatarNickname([did])` to retrieve
+ * the user's real Delta nickname and avatar. Strictly matches `entry.did === did` so
+ * another user's profile can never be attached to the verified session.
+ */
+export async function fetchDeltaProfileByDid(
+  did: string
+): Promise<{ did: string; nickname?: string; avatar?: string } | null> {
+  const cleanDid = (did || '').trim();
+  if (!cleanDid || typeof window === 'undefined' || typeof window.delta?.listAvatarNickname !== 'function') {
+    return null;
+  }
+  try {
+    const raw = await window.delta.listAvatarNickname([cleanDid]);
+    if (!Array.isArray(raw)) return null;
+    const match = raw.find(
+      (entry): entry is Record<string, unknown> =>
+        Boolean(entry && typeof entry === 'object' && String((entry as Record<string, unknown>).did || '').trim() === cleanDid)
+    );
+    if (!match) return null;
+    const nickname = typeof match.nickname === 'string' ? match.nickname.trim().slice(0, 80) : undefined;
+    const avatar = typeof match.avatar === 'string' ? safeAvatarUrl(match.avatar) : undefined;
+    return {
+      did: cleanDid,
+      ...(nickname ? { nickname } : {}),
+      ...(avatar ? { avatar } : {}),
+    };
+  } catch {
+    return null;
+  }
+}
+
 export type VerifyDeltaTokenResult =
   | {
       status: 'verified';
       sessionToken: string;
+      cloudBridgeMode: DeltaCloudBridgeMode;
+      firebaseCustomToken?: string;
       user: DeltaVerifiedUser;
     }
   | {
@@ -200,6 +272,8 @@ export async function verifyDeltaTokenWithBackend(
     verificationStatus?: string;
     errorCode?: string;
     sessionToken?: string;
+    cloudBridgeMode?: DeltaCloudBridgeMode;
+    firebaseCustomToken?: string;
     user?: DeltaVerifiedUser;
     error?: string;
   };
@@ -236,14 +310,25 @@ export async function verifyDeltaTokenWithBackend(
   return {
     status: 'verified',
     sessionToken: payload.sessionToken,
-    user: payload.user,
+    cloudBridgeMode: payload.cloudBridgeMode || 'render_session_bridge',
+    ...(payload.firebaseCustomToken ? { firebaseCustomToken: payload.firebaseCustomToken } : {}),
+    user: {
+      ...payload.user,
+      avatar: safeAvatarUrl(payload.user.avatar),
+    },
   };
 }
 
 /**
- * Checks whether an existing in-memory Delta session token is still valid on the server.
+ * Checks whether an existing in-memory Delta session token is still valid on the server
+ * and returns a renewed session token plus optional Firebase Custom Token when configured.
  */
-export async function checkDeltaSession(sessionToken: string): Promise<DeltaVerifiedUser | null> {
+export async function checkDeltaSession(sessionToken: string): Promise<{
+  sessionToken: string;
+  cloudBridgeMode: DeltaCloudBridgeMode;
+  firebaseCustomToken?: string;
+  user: DeltaVerifiedUser;
+} | null> {
   if (!sessionToken) return null;
   const apiBase = resolveBackendApiBaseUrl();
   try {
@@ -254,11 +339,220 @@ export async function checkDeltaSession(sessionToken: string): Promise<DeltaVeri
       },
     });
     if (!response.ok) return null;
-    const payload = (await response.json()) as { verified?: boolean; user?: DeltaVerifiedUser };
-    return payload.verified && payload.user?.did ? payload.user : null;
+    const payload = (await response.json()) as {
+      verified?: boolean;
+      sessionToken?: string;
+      cloudBridgeMode?: DeltaCloudBridgeMode;
+      firebaseCustomToken?: string;
+      user?: DeltaVerifiedUser;
+    };
+    if (!payload.verified || !payload.user?.did) return null;
+    return {
+      sessionToken: payload.sessionToken || sessionToken,
+      cloudBridgeMode: payload.cloudBridgeMode || 'render_session_bridge',
+      ...(payload.firebaseCustomToken ? { firebaseCustomToken: payload.firebaseCustomToken } : {}),
+      user: {
+        ...payload.user,
+        avatar: safeAvatarUrl(payload.user.avatar),
+      },
+    };
   } catch {
     return null;
   }
+}
+
+/**
+ * Refreshes the verified Delta user's display profile (avatar, nickname, balance) on the backend
+ * strictly scoped to the bearer session owner.
+ */
+export async function syncDeltaProfileWithBackend(
+  sessionToken: string,
+  patch: { nickname?: string; avatar?: string; balance?: string }
+): Promise<DeltaVerifiedUser | null> {
+  if (!sessionToken) return null;
+  const apiBase = resolveBackendApiBaseUrl();
+  try {
+    const response = await fetch(`${apiBase}/api/delta/profile`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${sessionToken}`,
+      },
+      body: JSON.stringify(patch),
+    });
+    if (!response.ok) return null;
+    const payload = (await response.json()) as { ok?: boolean; user?: DeltaVerifiedUser };
+    return payload.ok && payload.user?.did
+      ? { ...payload.user, avatar: safeAvatarUrl(payload.user.avatar) }
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function fetchDeltaCloudComments(
+  contentType: CommentItem['contentType'],
+  contentId: string,
+  opts?: { includeHidden?: boolean; bearerToken?: string | null }
+): Promise<CommentItem[]> {
+  const apiBase = resolveBackendApiBaseUrl();
+  const params = new URLSearchParams({ contentType, contentId });
+  if (opts?.includeHidden) params.set('includeHidden', 'true');
+  const headers: Record<string, string> = {};
+  if (opts?.bearerToken) {
+    headers.Authorization = `Bearer ${opts.bearerToken}`;
+  }
+  const response = await fetch(`${apiBase}/api/delta/comments?${params.toString()}`, { headers });
+  if (!response.ok) return [];
+  const payload = (await response.json()) as { comments?: CommentItem[] };
+  return Array.isArray(payload.comments) ? payload.comments : [];
+}
+
+export async function fetchAllDeltaCloudCommentsForAdmin(
+  bearerToken: string
+): Promise<CommentItem[]> {
+  if (!bearerToken) return [];
+  const apiBase = resolveBackendApiBaseUrl();
+  const response = await fetch(`${apiBase}/api/admin/delta-comments`, {
+    headers: { Authorization: `Bearer ${bearerToken}` },
+  });
+  if (!response.ok) return [];
+  const payload = (await response.json()) as { comments?: CommentItem[] };
+  return Array.isArray(payload.comments) ? payload.comments : [];
+}
+
+export async function createDeltaCloudComment(
+  sessionToken: string,
+  input: { contentType: CommentItem['contentType']; contentId: string; parentId?: string; body: string }
+): Promise<CommentItem> {
+  const apiBase = resolveBackendApiBaseUrl();
+  const response = await fetch(`${apiBase}/api/delta/comments`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${sessionToken}`,
+    },
+    body: JSON.stringify(input),
+  });
+  const payload = (await response.json()) as { comment?: CommentItem; error?: string };
+  if (!response.ok || !payload.comment) {
+    throw new Error(payload.error || 'Unable to post comment right now.');
+  }
+  return payload.comment;
+}
+
+export async function editDeltaCloudComment(
+  sessionToken: string,
+  commentId: string,
+  body: string
+): Promise<CommentItem> {
+  const apiBase = resolveBackendApiBaseUrl();
+  const response = await fetch(`${apiBase}/api/delta/comments/${encodeURIComponent(commentId)}`, {
+    method: 'PATCH',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${sessionToken}`,
+    },
+    body: JSON.stringify({ body }),
+  });
+  const payload = (await response.json()) as { comment?: CommentItem; error?: string };
+  if (!response.ok || !payload.comment) {
+    throw new Error(payload.error || 'Unable to update comment.');
+  }
+  return payload.comment;
+}
+
+export async function moderateDeltaCloudComment(
+  bearerToken: string,
+  commentId: string,
+  status: 'visible' | 'hidden'
+): Promise<CommentItem> {
+  const apiBase = resolveBackendApiBaseUrl();
+  const response = await fetch(`${apiBase}/api/delta/comments/${encodeURIComponent(commentId)}`, {
+    method: 'PATCH',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${bearerToken}`,
+    },
+    body: JSON.stringify({ status }),
+  });
+  const payload = (await response.json()) as { comment?: CommentItem; error?: string };
+  if (!response.ok || !payload.comment) {
+    throw new Error(payload.error || 'Unable to moderate comment.');
+  }
+  return payload.comment;
+}
+
+export async function deleteDeltaCloudComment(
+  bearerToken: string,
+  commentId: string
+): Promise<void> {
+  const apiBase = resolveBackendApiBaseUrl();
+  const response = await fetch(`${apiBase}/api/delta/comments/${encodeURIComponent(commentId)}`, {
+    method: 'DELETE',
+    headers: { Authorization: `Bearer ${bearerToken}` },
+  });
+  if (!response.ok) {
+    const payload = (await response.json().catch(() => ({}))) as { error?: string };
+    throw new Error(payload.error || 'Unable to delete comment.');
+  }
+}
+
+export async function fetchDeltaCloudLikedKeys(sessionToken: string): Promise<Set<string>> {
+  if (!sessionToken) return new Set();
+  const apiBase = resolveBackendApiBaseUrl();
+  try {
+    const response = await fetch(`${apiBase}/api/delta/likes`, {
+      headers: { Authorization: `Bearer ${sessionToken}` },
+    });
+    if (!response.ok) return new Set();
+    const payload = (await response.json()) as { likedKeys?: string[] };
+    return new Set(Array.isArray(payload.likedKeys) ? payload.likedKeys : []);
+  } catch {
+    return new Set();
+  }
+}
+
+export async function fetchDeltaCloudLikeCounts(): Promise<Record<string, number>> {
+  const apiBase = resolveBackendApiBaseUrl();
+  try {
+    const response = await fetch(`${apiBase}/api/delta/likes/counts`);
+    if (!response.ok) return {};
+    const payload = (await response.json()) as { counts?: Record<string, number> };
+    return payload.counts && typeof payload.counts === 'object' ? payload.counts : {};
+  } catch {
+    return {};
+  }
+}
+
+export async function toggleDeltaCloudLike(
+  sessionToken: string,
+  contentType: CommentItem['contentType'] | 'comment',
+  contentId: string
+): Promise<{ liked: boolean; likeKey: string; totalDeltaLikes: number }> {
+  const apiBase = resolveBackendApiBaseUrl();
+  const response = await fetch(`${apiBase}/api/delta/likes/toggle`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${sessionToken}`,
+    },
+    body: JSON.stringify({ contentType, contentId }),
+  });
+  const payload = (await response.json()) as {
+    liked?: boolean;
+    likeKey?: string;
+    totalDeltaLikes?: number;
+    error?: string;
+  };
+  if (!response.ok || typeof payload.liked !== 'boolean' || !payload.likeKey) {
+    throw new Error(payload.error || 'Unable to update like.');
+  }
+  return {
+    liked: payload.liked,
+    likeKey: payload.likeKey,
+    totalDeltaLikes: typeof payload.totalDeltaLikes === 'number' ? payload.totalDeltaLikes : 0,
+  };
 }
 
 /**

@@ -330,17 +330,22 @@ export interface HeroBanner {
 export interface CommentItem {
   id: string;
   contentId: string;
-  contentType: 'movie' | 'series' | 'video' | 'news';
+  contentType: 'movie' | 'series' | 'episode' | 'video' | 'news';
   parentId: string;
   userId: string;
+  authorDid?: string;
+  authorUid?: string;
   authorName: string;
   authorPhotoUrl: string;
   body: string;
   likesCount: number;
   status: 'visible' | 'hidden';
   edited: boolean;
+  source?: 'firestore' | 'delta_cloud';
   createdAt?: Timestamp | null;
   updatedAt?: Timestamp | null;
+  createdAtIso?: string;
+  updatedAtIso?: string;
 }
 
 export type NotificationType =
@@ -473,6 +478,7 @@ export interface DeltaVerifiedUser {
   uid: string;
   username: string;
   avatar: string;
+  balance?: string;
   cCode: string;
   roles: string[];
   accCanisterId: string;
@@ -485,6 +491,8 @@ export interface DeltaVerifiedUser {
   lastAuthenticatedAt: string;
   authCount: number;
 }
+
+export type DeltaCloudBridgeMode = 'firebase_custom_token' | 'render_session_bridge' | 'none';
 
 export interface DeltaAuthRecord {
   did: string;

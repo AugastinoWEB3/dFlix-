@@ -3,6 +3,7 @@ import { RefreshCw, ShieldCheck, X } from 'lucide-react';
 import { BrandLogo } from './BrandLogo';
 import { useAuth } from '../context/AuthContext';
 import { useI18n } from '../i18n/i18nContext';
+import { safeAvatarUrl } from '../lib/sanitize';
 
 interface AuthModalProps {
   open: boolean;
@@ -67,7 +68,19 @@ export const AuthModal: React.FC<AuthModalProps> = ({ open, onClose }) => {
         {isDeltaEnv ? (
           <div className="mt-5 space-y-4">
             {deltaAuthState === 'authenticated' && deltaUser ? (
-              <div className="rounded-lg border border-green-500/30 bg-green-500/10 p-4 text-center space-y-1">
+              <div className="rounded-lg border border-green-500/30 bg-green-500/10 p-4 text-center space-y-2">
+                {safeAvatarUrl(deltaUser.avatar) ? (
+                  <img
+                    src={safeAvatarUrl(deltaUser.avatar)}
+                    alt={deltaUser.username}
+                    referrerPolicy="no-referrer"
+                    className="w-14 h-14 mx-auto rounded-full object-cover border-2 border-[#FF7A00]"
+                  />
+                ) : (
+                  <span className="w-14 h-14 mx-auto rounded-full bg-[#123D2A] dark:bg-[#202020] text-white text-lg font-bold flex items-center justify-center border-2 border-[#FF7A00]">
+                    {(deltaUser.username || deltaUser.did || 'D').charAt(0).toUpperCase()}
+                  </span>
+                )}
                 <div className="inline-flex items-center gap-1.5 text-sm font-semibold text-green-700 dark:text-green-400">
                   <ShieldCheck className="w-4 h-4" />
                   <span>Verified</span>
@@ -81,6 +94,11 @@ export const AuthModal: React.FC<AuthModalProps> = ({ open, onClose }) => {
                 {deltaUser.uid && (
                   <p className="text-xs font-mono text-[#3A5448] dark:text-[#B3B3B3]">
                     UID: {deltaUser.uid}
+                  </p>
+                )}
+                {deltaUser.balance && (
+                  <p className="text-xs font-mono text-[#3A5448] dark:text-[#B3B3B3]">
+                    Balance: {deltaUser.balance}
                   </p>
                 )}
               </div>

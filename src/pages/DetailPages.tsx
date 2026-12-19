@@ -32,6 +32,7 @@ import {
   saveWatchProgress,
   toggleLike,
 } from '../services/firestoreService';
+import { toggleDeltaCloudLike } from '../services/deltaAuthService';
 import { formatSecondsClock, parseSubtitleTracks } from '../lib/sanitize';
 import { useAuth } from '../context/AuthContext';
 import { useI18n } from '../i18n/i18nContext';
@@ -312,7 +313,9 @@ interface MovieDetailPageProps {
   myList: MyListItem[];
   watchHistory: WatchHistoryItem[];
   likedIds: Set<string>;
+  deltaLikeCounts?: Record<string, number>;
   onLikeChanged: (likeKey: string, liked: boolean) => void;
+  onDeltaLikeCountChanged?: (countKey: string, totalDeltaLikes: number) => void;
   onToggleList: (item: Omit<MyListItem, 'id' | 'userId' | 'addedAt'>) => void;
   onRefreshHistory: () => void;
   onNavigate: (route: AppRoute) => void;
@@ -329,7 +332,9 @@ export const MovieDetailPage: React.FC<MovieDetailPageProps> = ({
   myList,
   watchHistory,
   likedIds,
+  deltaLikeCounts = {},
   onLikeChanged,
+  onDeltaLikeCountChanged,
   onToggleList,
   onRefreshHistory,
   onNavigate,
@@ -337,7 +342,7 @@ export const MovieDetailPage: React.FC<MovieDetailPageProps> = ({
   onNotify,
   onContentViewed,
 }) => {
-  const { user, profile } = useAuth();
+  const { user, profile, deltaSessionToken, isCloudSessionReady, effectiveLikeOwnerId } = useAuth();
   const { t, formatNumber } = useI18n();
   const allMoviesRef = useRef(allMovies);
   allMoviesRef.current = allMovies;
@@ -346,6 +351,7 @@ export const MovieDetailPage: React.FC<MovieDetailPageProps> = ({
   const [playerMode, setPlayerMode] = useState<'none' | 'movie' | 'trailer'>(autoplay ? 'movie' : 'none');
   const [copied, setCopied] = useState(false);
   const [moreInfoOpen, setMoreInfoOpen] = useState(false);
+  const [likingMovie, setLikingMovie] = useState(false);
 
   useEffect(() => {
     let active = true;
@@ -401,7 +407,8 @@ export const MovieDetailPage: React.FC<MovieDetailPageProps> = ({
   );
 
   const inList = myList.some((i) => i.contentType === 'movie' && i.contentId === movieId);
-  const isLiked = user ? likedIds.has(`${user.uid}_movie_${movieId}`) : false;
+  const isLiked = effectiveLikeOwnerId ? likedIds.has(`${effectiveLikeOwnerId}_movie_${movieId}`) : false;
+  const displayedMovieLikes = (movie?.likesCount || 0) + (deltaLikeCounts[`movie_${movieId}`] || 0);
 
   const related = useMemo(() => {
     if (!movie) return [];
@@ -442,13 +449,28 @@ export const MovieDetailPage: React.FC<MovieDetailPageProps> = ({
   );
 
   const handleLike = async () => {
-    if (!movie) return;
-    if (!user) return onRequireAuth();
-    const nowLiked = await toggleLike('movie', movie.id);
-    onLikeChanged(`${user.uid}_movie_${movie.id}`, nowLiked);
-    setMovie((prev) =>
-      prev ? { ...prev, likesCount: Math.max(0, prev.likesCount + (nowLiked ? 1 : -1)) } : prev
-    );
+    if (!movie || likingMovie) return;
+    if (!isCloudSessionReady || !effectiveLikeOwnerId) return onRequireAuth();
+    setLikingMovie(true);
+    try {
+      if (user) {
+        const nowLiked = await toggleLike('movie', movie.id);
+        onLikeChanged(`${effectiveLikeOwnerId}_movie_${movie.id}`, nowLiked);
+        setMovie((prev) =>
+          prev ? { ...prev, likesCount: Math.max(0, prev.likesCount + (nowLiked ? 1 : -1)) } : prev
+        );
+      } else if (deltaSessionToken) {
+        const res = await toggleDeltaCloudLike(deltaSessionToken, 'movie', movie.id);
+        onLikeChanged(res.likeKey, res.liked);
+        onDeltaLikeCountChanged?.(`movie_${movie.id}`, res.totalDeltaLikes);
+      } else {
+        onRequireAuth();
+      }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : t('error.generic'));
+    } finally {
+      setLikingMovie(false);
+    }
   };
 
   if (loading) {
@@ -555,7 +577,7 @@ export const MovieDetailPage: React.FC<MovieDetailPageProps> = ({
                 <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-[#3A5448] dark:text-white/85 font-mono tabular-nums dark:drop-shadow-sm">
                   <span>{formatNumber(movie.viewsCount)} {t('detail.views')}</span>
                   <span>·</span>
-                  <span>{formatNumber(movie.likesCount)} {t('detail.likes')}</span>
+                  <span>{formatNumber(displayedMovieLikes)} {t('detail.likes')}</span>
                   {canResume && historyItem && (
                     <>
                       <span>·</span>
@@ -608,8 +630,9 @@ export const MovieDetailPage: React.FC<MovieDetailPageProps> = ({
 
                   <button
                     type="button"
+                    disabled={likingMovie}
                     onClick={() => void handleLike()}
-                    className={`inline-flex items-center gap-2 px-4 py-3 rounded-lg text-sm font-medium border transition-colors ${
+                    className={`inline-flex items-center gap-2 px-4 py-3 rounded-lg text-sm font-medium border transition-colors disabled:opacity-60 ${
                       isLiked
                         ? 'bg-[#FF7A00]/15 dark:bg-[#FF7A00]/20 border-[#FF7A00] text-[#FF7A00]'
                         : 'bg-[#F4F6F5] hover:bg-[#E7ECE9] dark:bg-[#202020]/85 dark:hover:bg-[#2A2A2A] text-[#081F16] dark:text-white border-[#DDE4E0] dark:border-white/25'
@@ -730,7 +753,9 @@ interface SeriesDetailPageProps {
   myList: MyListItem[];
   watchHistory: WatchHistoryItem[];
   likedIds: Set<string>;
+  deltaLikeCounts?: Record<string, number>;
   onLikeChanged: (likeKey: string, liked: boolean) => void;
+  onDeltaLikeCountChanged?: (countKey: string, totalDeltaLikes: number) => void;
   onToggleList: (item: Omit<MyListItem, 'id' | 'userId' | 'addedAt'>) => void;
   onRefreshHistory: () => void;
   onNavigate: (route: AppRoute) => void;
@@ -749,7 +774,9 @@ export const SeriesDetailPage: React.FC<SeriesDetailPageProps> = ({
   myList,
   watchHistory,
   likedIds,
+  deltaLikeCounts = {},
   onLikeChanged,
+  onDeltaLikeCountChanged,
   onToggleList,
   onRefreshHistory,
   onNavigate,
@@ -757,7 +784,14 @@ export const SeriesDetailPage: React.FC<SeriesDetailPageProps> = ({
   onNotify,
   onContentViewed,
 }) => {
-  const { user, profile, isAnalyticsAdmin } = useAuth();
+  const {
+    user,
+    profile,
+    isAnalyticsAdmin,
+    deltaSessionToken,
+    isCloudSessionReady,
+    effectiveLikeOwnerId,
+  } = useAuth();
   const { t, formatDate, formatNumber } = useI18n();
   const [series, setSeries] = useState<Series | null>(() => allSeries.find((s) => s.id === seriesId) || null);
   const [seasons, setSeasons] = useState<Season[]>([]);
@@ -768,6 +802,7 @@ export const SeriesDetailPage: React.FC<SeriesDetailPageProps> = ({
   const [playingEpisode, setPlayingEpisode] = useState<Episode | null>(null);
   const [playingTrailer, setPlayingTrailer] = useState(false);
   const [moreInfoOpen, setMoreInfoOpen] = useState(false);
+  const [likingSeries, setLikingSeries] = useState(false);
   const [likingEpisodeIds, setLikingEpisodeIds] = useState<Set<string>>(() => new Set());
 
   useEffect(() => {
@@ -884,7 +919,8 @@ export const SeriesDetailPage: React.FC<SeriesDetailPageProps> = ({
   }, [activeSeasonId, seriesId, isAnalyticsAdmin, initialEpisodeId]);
 
   const inList = myList.some((i) => i.contentType === 'series' && i.contentId === seriesId);
-  const isLiked = user ? likedIds.has(`${user.uid}_series_${seriesId}`) : false;
+  const isLiked = effectiveLikeOwnerId ? likedIds.has(`${effectiveLikeOwnerId}_series_${seriesId}`) : false;
+  const displayedSeriesLikes = (series?.likesCount || 0) + (deltaLikeCounts[`series_${seriesId}`] || 0);
 
   const progressMap = useMemo(() => {
     const map = new Map<string, WatchHistoryItem>();
@@ -928,7 +964,7 @@ export const SeriesDetailPage: React.FC<SeriesDetailPageProps> = ({
 
   const handleEpisodeLike = useCallback(
     async (ep: Episode) => {
-      if (!user) {
+      if (!isCloudSessionReady || !effectiveLikeOwnerId) {
         onRequireAuth();
         return;
       }
@@ -939,21 +975,31 @@ export const SeriesDetailPage: React.FC<SeriesDetailPageProps> = ({
         return next;
       });
       try {
-        const nowLiked = await toggleLike('episode', ep.id, { seriesId, seasonId: ep.seasonId });
-        onLikeChanged(`${user.uid}_episode_${ep.id}`, nowLiked);
-        const delta = nowLiked ? 1 : -1;
-        setEpisodes((prev) =>
-          prev.map((item) =>
-            item.id === ep.id
-              ? { ...item, likesCount: Math.max(0, (item.likesCount || 0) + delta) }
-              : item
-          )
-        );
-        setPlayingEpisode((prev) =>
-          prev && prev.id === ep.id
-            ? { ...prev, likesCount: Math.max(0, (prev.likesCount || 0) + delta) }
-            : prev
-        );
+        if (user) {
+          const nowLiked = await toggleLike('episode', ep.id, { seriesId, seasonId: ep.seasonId });
+          onLikeChanged(`${effectiveLikeOwnerId}_episode_${ep.id}`, nowLiked);
+          const delta = nowLiked ? 1 : -1;
+          setEpisodes((prev) =>
+            prev.map((item) =>
+              item.id === ep.id
+                ? { ...item, likesCount: Math.max(0, (item.likesCount || 0) + delta) }
+                : item
+            )
+          );
+          setPlayingEpisode((prev) =>
+            prev && prev.id === ep.id
+              ? { ...prev, likesCount: Math.max(0, (prev.likesCount || 0) + delta) }
+              : prev
+          );
+        } else if (deltaSessionToken) {
+          const res = await toggleDeltaCloudLike(deltaSessionToken, 'episode', ep.id);
+          onLikeChanged(res.likeKey, res.liked);
+          onDeltaLikeCountChanged?.(`episode_${ep.id}`, res.totalDeltaLikes);
+        } else {
+          onRequireAuth();
+        }
+      } catch (err) {
+        onNotify(err instanceof Error ? err.message : t('error.generic'));
       } finally {
         setLikingEpisodeIds((prev) => {
           const next = new Set(prev);
@@ -962,7 +1008,7 @@ export const SeriesDetailPage: React.FC<SeriesDetailPageProps> = ({
         });
       }
     },
-    [likingEpisodeIds, onLikeChanged, onRequireAuth, seriesId, user]
+    [deltaSessionToken, effectiveLikeOwnerId, isCloudSessionReady, likingEpisodeIds, onDeltaLikeCountChanged, onLikeChanged, onNotify, onRequireAuth, seriesId, t, user]
   );
 
   const startEpisode = (ep: Episode) => {
@@ -1040,8 +1086,12 @@ export const SeriesDetailPage: React.FC<SeriesDetailPageProps> = ({
                 onClose={() => setPlayingEpisode(null)}
               />
               {(() => {
-                const isEpLiked = user ? likedIds.has(`${user.uid}_episode_${playingEpisode.id}`) : false;
+                const isEpLiked = effectiveLikeOwnerId
+                  ? likedIds.has(`${effectiveLikeOwnerId}_episode_${playingEpisode.id}`)
+                  : false;
                 const isEpLiking = likingEpisodeIds.has(playingEpisode.id);
+                const displayedEpLikes =
+                  (playingEpisode.likesCount || 0) + (deltaLikeCounts[`episode_${playingEpisode.id}`] || 0);
                 return (
                   <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-xl border border-[#DDE4E0] dark:border-[#2A2A2A] bg-[#F4F6F5]/95 dark:bg-[#141414]/95 px-4 py-3">
                     <div className="min-w-0 space-y-1">
@@ -1055,7 +1105,7 @@ export const SeriesDetailPage: React.FC<SeriesDetailPageProps> = ({
                         <span aria-hidden="true">·</span>
                         <span className="inline-flex items-center gap-1.5">
                           <Heart className={`w-3.5 h-3.5 ${isEpLiked ? 'text-[#FF7A00] fill-current' : 'text-[#3A5448] dark:text-[#B3B3B3]'}`} />
-                          {formatNumber(playingEpisode.likesCount || 0)} {t('detail.likes')}
+                          {formatNumber(displayedEpLikes)} {t('detail.likes')}
                         </span>
                       </div>
                     </div>
@@ -1129,7 +1179,7 @@ export const SeriesDetailPage: React.FC<SeriesDetailPageProps> = ({
                   </button>
                 </div>
                 <p className="text-xs text-[#3A5448] dark:text-white/85 font-mono tabular-nums dark:drop-shadow-sm">
-                  {formatNumber(series.viewsCount)} {t('detail.views')} · {formatNumber(series.likesCount)} {t('detail.likes')} · {series.language || 'English'}
+                  {formatNumber(series.viewsCount)} {t('detail.views')} · {formatNumber(displayedSeriesLikes)} {t('detail.likes')} · {series.language || 'English'}
                 </p>
 
                 <div className="pt-2 flex flex-wrap items-center gap-3">
@@ -1173,13 +1223,30 @@ export const SeriesDetailPage: React.FC<SeriesDetailPageProps> = ({
                   </button>
                   <button
                     type="button"
+                    disabled={likingSeries}
                     onClick={async () => {
-                      if (!user) return onRequireAuth();
-                      const nowLiked = await toggleLike('series', series.id);
-                      onLikeChanged(`${user.uid}_series_${series.id}`, nowLiked);
-                      setSeries((prev) =>
-                        prev ? { ...prev, likesCount: Math.max(0, prev.likesCount + (nowLiked ? 1 : -1)) } : prev
-                      );
+                      if (likingSeries) return;
+                      if (!isCloudSessionReady || !effectiveLikeOwnerId) return onRequireAuth();
+                      setLikingSeries(true);
+                      try {
+                        if (user) {
+                          const nowLiked = await toggleLike('series', series.id);
+                          onLikeChanged(`${effectiveLikeOwnerId}_series_${series.id}`, nowLiked);
+                          setSeries((prev) =>
+                            prev ? { ...prev, likesCount: Math.max(0, prev.likesCount + (nowLiked ? 1 : -1)) } : prev
+                          );
+                        } else if (deltaSessionToken) {
+                          const res = await toggleDeltaCloudLike(deltaSessionToken, 'series', series.id);
+                          onLikeChanged(res.likeKey, res.liked);
+                          onDeltaLikeCountChanged?.(`series_${series.id}`, res.totalDeltaLikes);
+                        } else {
+                          onRequireAuth();
+                        }
+                      } catch (err) {
+                        onNotify(err instanceof Error ? err.message : t('error.generic'));
+                      } finally {
+                        setLikingSeries(false);
+                      }
                     }}
                     className={`inline-flex items-center gap-2 px-4 py-3 rounded-lg text-sm font-medium border transition-colors ${
                       isLiked
@@ -1326,7 +1393,7 @@ export const SeriesDetailPage: React.FC<SeriesDetailPageProps> = ({
                         <button
                           type="button"
                           disabled={likingEpisodeIds.has(ep.id)}
-                          aria-pressed={user ? likedIds.has(`${user.uid}_episode_${ep.id}`) : false}
+                          aria-pressed={effectiveLikeOwnerId ? likedIds.has(`${effectiveLikeOwnerId}_episode_${ep.id}`) : false}
                           onClick={(e) => {
                             e.stopPropagation();
                             void handleEpisodeLike(ep);
@@ -1338,14 +1405,16 @@ export const SeriesDetailPage: React.FC<SeriesDetailPageProps> = ({
                             }
                           }}
                           className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border font-sans text-xs font-medium transition-colors disabled:opacity-60 ${
-                            user && likedIds.has(`${user.uid}_episode_${ep.id}`)
+                            effectiveLikeOwnerId && likedIds.has(`${effectiveLikeOwnerId}_episode_${ep.id}`)
                               ? 'bg-[#FF7A00]/15 dark:bg-[#FF7A00]/20 border-[#FF7A00] text-[#FF7A00]'
                               : 'bg-[#F4F6F5] hover:bg-[#E7ECE9] dark:bg-[#181818] dark:hover:bg-[#242424] border-[#DDE4E0] dark:border-[#2A2A2A] text-[#081F16] dark:text-white'
                           }`}
                         >
-                          <Heart className={`w-3.5 h-3.5 ${user && likedIds.has(`${user.uid}_episode_${ep.id}`) ? 'fill-current' : ''}`} />
-                          <span className="font-mono tabular-nums">{formatNumber(ep.likesCount || 0)}</span>
-                          <span>{user && likedIds.has(`${user.uid}_episode_${ep.id}`) ? t('action.liked') : t('action.like')}</span>
+                          <Heart className={`w-3.5 h-3.5 ${effectiveLikeOwnerId && likedIds.has(`${effectiveLikeOwnerId}_episode_${ep.id}`) ? 'fill-current' : ''}`} />
+                          <span className="font-mono tabular-nums">
+                            {formatNumber((ep.likesCount || 0) + (deltaLikeCounts[`episode_${ep.id}`] || 0))}
+                          </span>
+                          <span>{effectiveLikeOwnerId && likedIds.has(`${effectiveLikeOwnerId}_episode_${ep.id}`) ? t('action.liked') : t('action.like')}</span>
                         </button>
                       </div>
                     </div>
@@ -1374,6 +1443,21 @@ export const SeriesDetailPage: React.FC<SeriesDetailPageProps> = ({
               ))}
             </div>
           </section>
+        )}
+
+        {playingEpisode && (
+          <div className="space-y-2">
+            <p className="text-xs font-mono uppercase tracking-wider text-[#FF7A00] font-semibold">
+              Episode Discussion · S{playingEpisode.seasonNumber} E{playingEpisode.episodeNumber}: {playingEpisode.title}
+            </p>
+            <CommentsSection
+              contentType="episode"
+              contentId={playingEpisode.id}
+              likedIds={likedIds}
+              onLikeChanged={onLikeChanged}
+              onRequireAuth={onRequireAuth}
+            />
+          </div>
         )}
 
         <CommentsSection
@@ -1417,7 +1501,9 @@ interface VideoDetailPageProps {
   myList: MyListItem[];
   watchHistory: WatchHistoryItem[];
   likedIds: Set<string>;
+  deltaLikeCounts?: Record<string, number>;
   onLikeChanged: (likeKey: string, liked: boolean) => void;
+  onDeltaLikeCountChanged?: (countKey: string, totalDeltaLikes: number) => void;
   onToggleList: (item: Omit<MyListItem, 'id' | 'userId' | 'addedAt'>) => void;
   onRefreshHistory: () => void;
   onNavigate: (route: AppRoute) => void;
@@ -1434,7 +1520,9 @@ export const VideoDetailPage: React.FC<VideoDetailPageProps> = ({
   myList,
   watchHistory,
   likedIds,
+  deltaLikeCounts = {},
   onLikeChanged,
+  onDeltaLikeCountChanged,
   onToggleList,
   onRefreshHistory,
   onNavigate,
@@ -1442,13 +1530,14 @@ export const VideoDetailPage: React.FC<VideoDetailPageProps> = ({
   onNotify,
   onContentViewed,
 }) => {
-  const { user, profile } = useAuth();
+  const { user, profile, deltaSessionToken, isCloudSessionReady, effectiveLikeOwnerId } = useAuth();
   const { t, formatDate, formatNumber } = useI18n();
   const allVideosRef = useRef(allVideos);
   allVideosRef.current = allVideos;
   const [video, setVideo] = useState<VideoItem | null>(() => allVideos.find((v) => v.id === videoId) || null);
   const [loading, setLoading] = useState(!video);
   const [moreInfoOpen, setMoreInfoOpen] = useState(false);
+  const [likingVideo, setLikingVideo] = useState(false);
 
   useEffect(() => {
     let active = true;
@@ -1546,7 +1635,8 @@ export const VideoDetailPage: React.FC<VideoDetailPageProps> = ({
   }
 
   const inList = myList.some((i) => i.contentType === 'video' && i.contentId === video.id);
-  const isLiked = user ? likedIds.has(`${user.uid}_video_${video.id}`) : false;
+  const isLiked = effectiveLikeOwnerId ? likedIds.has(`${effectiveLikeOwnerId}_video_${video.id}`) : false;
+  const displayedVideoLikes = (video.likesCount || 0) + (deltaLikeCounts[`video_${video.id}`] || 0);
   const moreVideos = allVideos.filter((v) => v.id !== video.id).slice(0, 6);
 
   return (
@@ -1583,7 +1673,7 @@ export const VideoDetailPage: React.FC<VideoDetailPageProps> = ({
               <div className="flex items-center gap-3 text-xs font-mono tabular-nums text-[#3A5448] dark:text-[#B3B3B3]">
                 <span>{formatNumber(video.viewsCount)} {t('detail.views')}</span>
                 <span>·</span>
-                <span>{formatNumber(video.likesCount)} {t('detail.likes')}</span>
+                <span>{formatNumber(displayedVideoLikes)} {t('detail.likes')}</span>
                 {video.duration && (
                   <>
                     <span>·</span>
@@ -1598,15 +1688,32 @@ export const VideoDetailPage: React.FC<VideoDetailPageProps> = ({
               <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
+                  disabled={likingVideo}
                   onClick={async () => {
-                    if (!user) return onRequireAuth();
-                    const nowLiked = await toggleLike('video', video.id);
-                    onLikeChanged(`${user.uid}_video_${video.id}`, nowLiked);
-                    setVideo((prev) =>
-                      prev ? { ...prev, likesCount: Math.max(0, prev.likesCount + (nowLiked ? 1 : -1)) } : prev
-                    );
+                    if (likingVideo) return;
+                    if (!isCloudSessionReady || !effectiveLikeOwnerId) return onRequireAuth();
+                    setLikingVideo(true);
+                    try {
+                      if (user) {
+                        const nowLiked = await toggleLike('video', video.id);
+                        onLikeChanged(`${effectiveLikeOwnerId}_video_${video.id}`, nowLiked);
+                        setVideo((prev) =>
+                          prev ? { ...prev, likesCount: Math.max(0, prev.likesCount + (nowLiked ? 1 : -1)) } : prev
+                        );
+                      } else if (deltaSessionToken) {
+                        const res = await toggleDeltaCloudLike(deltaSessionToken, 'video', video.id);
+                        onLikeChanged(res.likeKey, res.liked);
+                        onDeltaLikeCountChanged?.(`video_${video.id}`, res.totalDeltaLikes);
+                      } else {
+                        onRequireAuth();
+                      }
+                    } catch (err) {
+                      onNotify(err instanceof Error ? err.message : t('error.generic'));
+                    } finally {
+                      setLikingVideo(false);
+                    }
                   }}
-                  className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-semibold border transition-colors ${
+                  className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-semibold border transition-colors disabled:opacity-60 ${
                     isLiked
                       ? 'bg-[#FF7A00] border-[#FF7A00] text-white'
                       : 'border-[#DDE4E0] dark:border-[#2A2A2A] hover:border-[#FF7A00]'

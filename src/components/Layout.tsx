@@ -19,7 +19,6 @@ import {
 import { BrandLogo } from './BrandLogo';
 import { useAuth } from '../context/AuthContext';
 import { useI18n } from '../i18n/i18nContext';
-import { safeUrl } from '../lib/sanitize';
 import type { AppRoute } from '../types';
 
 interface LayoutProps {
@@ -44,13 +43,11 @@ export const Layout: React.FC<LayoutProps> = ({
     isDeltaEnv,
     canAccessAdminStudio,
     effectiveDisplayName,
+    effectiveAvatarUrl,
     logout,
   } = useAuth();
   const hasActiveAccount = Boolean(user || deltaUser);
-  const headerAvatarUrl =
-    isDeltaEnv && deltaUser
-      ? safeUrl(deltaUser.avatar || profile?.photoURL || user?.photoURL || '')
-      : safeUrl(profile?.photoURL || user?.photoURL || '');
+  const headerAvatarUrl = effectiveAvatarUrl;
   const { t } = useI18n();
   const [scrolled, setScrolled] = useState(false);
   const [userMenuOpen, setUserMenuOpen] = useState(false);

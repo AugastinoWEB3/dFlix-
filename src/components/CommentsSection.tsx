@@ -23,6 +23,14 @@ import {
   toggleLike,
 } from '../services/firestoreService';
 import {
+  createDeltaCloudComment,
+  deleteDeltaCloudComment,
+  editDeltaCloudComment,
+  fetchDeltaCloudComments,
+  moderateDeltaCloudComment,
+  toggleDeltaCloudLike,
+} from '../services/deltaAuthService';
+import {
   computeCommentSourceVersion,
   getCachedCommentTranslation,
   getKnownCommentSourceLanguage,
@@ -30,13 +38,25 @@ import {
   translateCommentText,
   type TranslatedCommentData,
 } from '../services/translationService';
+import { safeAvatarUrl } from '../lib/sanitize';
 import { getLanguageMeta } from '../i18n/languages';
 import { useAuth } from '../context/AuthContext';
 import { useI18n } from '../i18n/i18nContext';
 import type { CommentItem } from '../types';
 
+function commentTimestampMs(c: CommentItem): number {
+  const ts = c.createdAt as unknown as { toMillis?: () => number; seconds?: number } | null;
+  if (ts && typeof ts.toMillis === 'function') return ts.toMillis();
+  if (ts && typeof ts.seconds === 'number') return ts.seconds * 1000;
+  if (c.createdAtIso) {
+    const parsed = Date.parse(c.createdAtIso);
+    if (!Number.isNaN(parsed)) return parsed;
+  }
+  return 0;
+}
+
 interface CommentsSectionProps {
-  contentType: 'movie' | 'series' | 'video' | 'news';
+  contentType: 'movie' | 'series' | 'episode' | 'video' | 'news';
   contentId: string;
   likedIds: Set<string>;
   onLikeChanged: (likeKey: string, liked: boolean) => void;
@@ -50,12 +70,24 @@ export const CommentsSection: React.FC<CommentsSectionProps> = ({
   onLikeChanged,
   onRequireAuth,
 }) => {
-  const { user, profile, isContentAdmin, isDeltaEnv, deltaUser } = useAuth();
+  const {
+    user,
+    isContentAdmin,
+    isDeltaEnv,
+    deltaUser,
+    deltaSessionToken,
+    isCloudSessionReady,
+    effectiveDisplayName,
+    effectiveAvatarUrl,
+    effectiveLikeOwnerId,
+    getAdminBearerToken,
+  } = useAuth();
   const { t, formatDate, languages } = useI18n();
   const [comments, setComments] = useState<CommentItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [draft, setDraft] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const [likingCommentIds, setLikingCommentIds] = useState<Set<string>>(() => new Set());
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editBody, setEditBody] = useState('');
   const [replyToId, setReplyToId] = useState<string | null>(null);
@@ -83,14 +115,34 @@ export const CommentsSection: React.FC<CommentsSectionProps> = ({
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const data = await fetchComments(contentType, contentId, isContentAdmin);
-      setComments(data);
+      const modBearer = isContentAdmin
+        ? deltaSessionToken || (await getAdminBearerToken().catch(() => null))
+        : null;
+      const [firestoreRes, deltaRes] = await Promise.all([
+        fetchComments(contentType, contentId, Boolean(user && isContentAdmin)).catch(() => [] as CommentItem[]),
+        fetchDeltaCloudComments(contentType, contentId, {
+          includeHidden: isContentAdmin && Boolean(modBearer),
+          bearerToken: modBearer,
+        }).catch(() => [] as CommentItem[]),
+      ]);
+      const mergedMap = new Map<string, CommentItem>();
+      firestoreRes.forEach((item) => {
+        mergedMap.set(item.id, { ...item, source: item.source || 'firestore' });
+      });
+      deltaRes.forEach((item) => {
+        mergedMap.set(item.id, { ...item, source: 'delta_cloud' });
+      });
+      const merged = Array.from(mergedMap.values()).sort(
+        (a, b) => commentTimestampMs(b) - commentTimestampMs(a)
+      );
+      setComments(merged);
+      setError(null);
     } catch {
       setError(t('error.generic'));
     } finally {
       setLoading(false);
     }
-  }, [contentId, contentType, isContentAdmin, t]);
+  }, [contentId, contentType, deltaSessionToken, getAdminBearerToken, isContentAdmin, t, user]);
 
   useEffect(() => {
     void load();
@@ -365,7 +417,7 @@ export const CommentsSection: React.FC<CommentsSectionProps> = ({
 
   const handleSubmit = async (e: React.FormEvent, parentId = '') => {
     e.preventDefault();
-    if (!user) {
+    if (!isCloudSessionReady) {
       onRequireAuth();
       return;
     }
@@ -374,18 +426,28 @@ export const CommentsSection: React.FC<CommentsSectionProps> = ({
     setSubmitting(true);
     setError(null);
     try {
-      await createComment({
-        contentType,
-        contentId,
-        parentId,
-        body: text,
-        authorName:
-          (isDeltaEnv && deltaUser?.username) ||
-          profile?.displayName ||
-          user.displayName ||
-          'dFlix+ Member',
-        authorPhotoUrl: profile?.photoURL || user.photoURL || '',
-      });
+      if (user) {
+        await createComment({
+          contentType,
+          contentId,
+          parentId,
+          body: text,
+          authorName: effectiveDisplayName || user.displayName || 'dFlix+ Member',
+          authorPhotoUrl: effectiveAvatarUrl || '',
+          ...(isDeltaEnv && deltaUser?.did ? { authorDid: deltaUser.did } : {}),
+          ...(isDeltaEnv && deltaUser?.uid ? { authorUid: deltaUser.uid } : {}),
+        });
+      } else if (deltaSessionToken) {
+        await createDeltaCloudComment(deltaSessionToken, {
+          contentType,
+          contentId,
+          parentId,
+          body: text,
+        });
+      } else {
+        onRequireAuth();
+        return;
+      }
       if (parentId) {
         setReplyBody('');
         setReplyToId(null);
@@ -393,53 +455,125 @@ export const CommentsSection: React.FC<CommentsSectionProps> = ({
         setDraft('');
       }
       await load();
-    } catch {
-      setError(t('error.generic'));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : t('error.generic'));
     } finally {
       setSubmitting(false);
     }
   };
 
-  const handleSaveEdit = async (id: string) => {
+  const handleSaveEdit = async (comment: CommentItem) => {
     const clean = editBody.trim();
     if (!clean) return;
     setSubmitting(true);
+    setError(null);
     try {
-      await editComment(id, clean);
+      if (comment.source === 'delta_cloud') {
+        if (!deltaSessionToken) throw new Error('Please sign in again to edit this comment.');
+        await editDeltaCloudComment(deltaSessionToken, comment.id, clean);
+      } else {
+        await editComment(comment.id, clean);
+      }
       setEditingId(null);
       setEditBody('');
       await load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : t('error.generic'));
     } finally {
       setSubmitting(false);
     }
   };
 
-  const handleDelete = async (id: string) => {
-    await deleteComment(id);
-    setComments((prev) => prev.filter((c) => c.id !== id && c.parentId !== id));
+  const handleDelete = async (comment: CommentItem) => {
+    setError(null);
+    try {
+      if (comment.source === 'delta_cloud') {
+        const bearer = deltaSessionToken || (await getAdminBearerToken());
+        if (!bearer) throw new Error('Authorization required to delete this comment.');
+        await deleteDeltaCloudComment(bearer, comment.id);
+      } else {
+        await deleteComment(comment.id);
+      }
+      setComments((prev) => prev.filter((c) => c.id !== comment.id && c.parentId !== comment.id));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : t('error.generic'));
+    }
   };
 
   const handleToggleLike = async (comment: CommentItem) => {
-    if (!user) {
+    if (!isCloudSessionReady || !effectiveLikeOwnerId) {
       onRequireAuth();
       return;
     }
-    const likeKey = `${user.uid}_comment_${comment.id}`;
-    const nowLiked = await toggleLike('comment', comment.id);
-    onLikeChanged(likeKey, nowLiked);
-    setComments((prev) =>
-      prev.map((c) =>
-        c.id === comment.id
-          ? { ...c, likesCount: Math.max(0, c.likesCount + (nowLiked ? 1 : -1)) }
-          : c
-      )
-    );
+    if (likingCommentIds.has(comment.id)) return;
+    setLikingCommentIds((prev) => {
+      const next = new Set(prev);
+      next.add(comment.id);
+      return next;
+    });
+    setError(null);
+    try {
+      if (user && comment.source !== 'delta_cloud') {
+        const likeKey = `${effectiveLikeOwnerId}_comment_${comment.id}`;
+        const nowLiked = await toggleLike('comment', comment.id);
+        onLikeChanged(likeKey, nowLiked);
+        setComments((prev) =>
+          prev.map((c) =>
+            c.id === comment.id
+              ? { ...c, likesCount: Math.max(0, c.likesCount + (nowLiked ? 1 : -1)) }
+              : c
+          )
+        );
+      } else if (deltaSessionToken) {
+        const res = await toggleDeltaCloudLike(deltaSessionToken, 'comment', comment.id);
+        onLikeChanged(res.likeKey, res.liked);
+        setComments((prev) =>
+          prev.map((c) =>
+            c.id === comment.id
+              ? { ...c, likesCount: Math.max(0, c.likesCount + (res.liked ? 1 : -1)) }
+              : c
+          )
+        );
+      } else if (user && comment.source === 'delta_cloud') {
+        const likeKey = `${effectiveLikeOwnerId}_comment_${comment.id}`;
+        const nowLiked = await toggleLike('comment', comment.id);
+        onLikeChanged(likeKey, nowLiked);
+        setComments((prev) =>
+          prev.map((c) =>
+            c.id === comment.id
+              ? { ...c, likesCount: Math.max(0, c.likesCount + (nowLiked ? 1 : -1)) }
+              : c
+          )
+        );
+      } else {
+        onRequireAuth();
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : t('error.generic'));
+    } finally {
+      setLikingCommentIds((prev) => {
+        const next = new Set(prev);
+        next.delete(comment.id);
+        return next;
+      });
+    }
   };
 
   const handleModerate = async (comment: CommentItem) => {
     const nextStatus = comment.status === 'visible' ? 'hidden' : 'visible';
-    await moderateComment(comment.id, nextStatus);
-    setComments((prev) => prev.map((c) => (c.id === comment.id ? { ...c, status: nextStatus } : c)));
+    setError(null);
+    try {
+      if (comment.source === 'delta_cloud') {
+        const bearer = deltaSessionToken || (await getAdminBearerToken());
+        if (!bearer) throw new Error('Administrator authorization required.');
+        await moderateDeltaCloudComment(bearer, comment.id, nextStatus);
+      } else {
+        await moderateComment(comment.id, nextStatus);
+      }
+      setComments((prev) => prev.map((c) => (c.id === comment.id ? { ...c, status: nextStatus } : c)));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : t('error.generic'));
+    }
   };
 
   const topLevel = comments.filter((c) => !c.parentId);
@@ -452,8 +586,15 @@ export const CommentsSection: React.FC<CommentsSectionProps> = ({
   }, {});
 
   const renderComment = (c: CommentItem, isReply = false) => {
-    const isOwner = user?.uid === c.userId;
-    const isLiked = user ? likedIds.has(`${user.uid}_comment_${c.id}`) : false;
+    const isOwner = Boolean(
+      effectiveLikeOwnerId &&
+        (c.userId === effectiveLikeOwnerId ||
+          (isDeltaEnv && deltaUser?.did && c.authorDid === deltaUser.did))
+    );
+    const isLiked = effectiveLikeOwnerId
+      ? likedIds.has(`${effectiveLikeOwnerId}_comment_${c.id}`)
+      : false;
+    const avatarSrc = safeAvatarUrl(c.authorPhotoUrl);
     const currentSourceVersion = computeCommentSourceVersion(c);
     const storedTr = translations[c.id];
     const activeTr = storedTr && storedTr.sourceVersion === currentSourceVersion ? storedTr : undefined;
@@ -482,24 +623,29 @@ export const CommentsSection: React.FC<CommentsSectionProps> = ({
         } ${c.status === 'hidden' ? 'opacity-55' : ''}`}
       >
         <div className="flex items-start gap-3">
-          {c.authorPhotoUrl ? (
+          {avatarSrc ? (
             <img
-              src={c.authorPhotoUrl}
+              src={avatarSrc}
               alt={c.authorName}
               referrerPolicy="no-referrer"
               className="w-8 h-8 rounded-full object-cover shrink-0 mt-0.5"
             />
           ) : (
             <span className="w-8 h-8 rounded-full bg-[#123D2A] dark:bg-[#202020] text-white text-xs font-semibold flex items-center justify-center shrink-0 mt-0.5">
-              {c.authorName.charAt(0).toUpperCase()}
+              {(c.authorName || 'D').charAt(0).toUpperCase()}
             </span>
           )}
           <div className="flex-1 min-w-0">
             <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs">
               <span className="font-semibold text-[#081F16] dark:text-white">{c.authorName}</span>
+              {c.authorUid && (
+                <span className="font-mono text-[11px] text-[#3A5448] dark:text-[#B3B3B3]">
+                  UID: {c.authorUid}
+                </span>
+              )}
               <span className="text-[#83A392] dark:text-[#B3B3B3]">·</span>
               <span className="text-[#3A5448] dark:text-[#B3B3B3]">
-                {formatDate(c.createdAt) || 'Just now'}
+                {formatDate(c.createdAt || c.createdAtIso) || 'Just now'}
               </span>
               {c.edited && (
                 <>
@@ -528,7 +674,7 @@ export const CommentsSection: React.FC<CommentsSectionProps> = ({
                   <button
                     type="button"
                     disabled={submitting}
-                    onClick={() => void handleSaveEdit(c.id)}
+                    onClick={() => void handleSaveEdit(c)}
                     className="px-3 py-1.5 rounded-lg bg-[#FF7A00] text-white text-xs font-semibold"
                   >
                     {t('action.save')}
@@ -650,8 +796,9 @@ export const CommentsSection: React.FC<CommentsSectionProps> = ({
             <div className="mt-2.5 flex flex-wrap items-center gap-4 text-xs text-[#3A5448] dark:text-[#B3B3B3]">
               <button
                 type="button"
+                disabled={likingCommentIds.has(c.id)}
                 onClick={() => void handleToggleLike(c)}
-                className={`inline-flex items-center gap-1 hover:text-[#FF7A00] transition-colors ${
+                className={`inline-flex items-center gap-1 hover:text-[#FF7A00] transition-colors disabled:opacity-60 ${
                   isLiked ? 'text-[#FF7A00] font-semibold' : ''
                 }`}
               >
@@ -663,7 +810,7 @@ export const CommentsSection: React.FC<CommentsSectionProps> = ({
                 <button
                   type="button"
                   onClick={() => {
-                    if (!user) return onRequireAuth();
+                    if (!isCloudSessionReady) return onRequireAuth();
                     setReplyToId(replyToId === c.id ? null : c.id);
                     setReplyBody('');
                   }}
@@ -742,7 +889,7 @@ export const CommentsSection: React.FC<CommentsSectionProps> = ({
               {(isOwner || isContentAdmin) && (
                 <button
                   type="button"
-                  onClick={() => void handleDelete(c.id)}
+                  onClick={() => void handleDelete(c)}
                   className="inline-flex items-center gap-1 hover:text-red-500 transition-colors"
                 >
                   <Trash2 className="w-3.5 h-3.5" />
@@ -788,17 +935,31 @@ export const CommentsSection: React.FC<CommentsSectionProps> = ({
         </span>
       </div>
 
-      {user ? (
+      {isCloudSessionReady ? (
         <form onSubmit={(e) => void handleSubmit(e)} className="mb-6 space-y-3">
-          <textarea
-            value={draft}
-            onChange={(e) => setDraft(e.target.value)}
-            maxLength={2000}
-            rows={3}
-            placeholder={t('detail.writeComment')}
-            className="w-full rounded-lg border border-[#DDE4E0] dark:border-[#2A2A2A] bg-[#F4F6F5] dark:bg-[#181818] px-4 py-3 text-sm text-[#081F16] dark:text-white placeholder:text-[#83A392] dark:placeholder:text-[#B3B3B3] focus:border-[#FF7A00] focus:outline-none"
-          />
-          <div className="flex items-center justify-between">
+          <div className="flex items-start gap-3">
+            {effectiveAvatarUrl ? (
+              <img
+                src={effectiveAvatarUrl}
+                alt={effectiveDisplayName}
+                referrerPolicy="no-referrer"
+                className="w-9 h-9 rounded-full object-cover border border-[#FF7A00]/60 shrink-0 mt-0.5"
+              />
+            ) : (
+              <span className="w-9 h-9 rounded-full bg-[#123D2A] dark:bg-[#202020] text-white text-xs font-semibold flex items-center justify-center border border-[#FF7A00]/60 shrink-0 mt-0.5">
+                {(effectiveDisplayName || 'D').charAt(0).toUpperCase()}
+              </span>
+            )}
+            <textarea
+              value={draft}
+              onChange={(e) => setDraft(e.target.value)}
+              maxLength={2000}
+              rows={3}
+              placeholder={t('detail.writeComment')}
+              className="flex-1 rounded-lg border border-[#DDE4E0] dark:border-[#2A2A2A] bg-[#F4F6F5] dark:bg-[#181818] px-4 py-3 text-sm text-[#081F16] dark:text-white placeholder:text-[#83A392] dark:placeholder:text-[#B3B3B3] focus:border-[#FF7A00] focus:outline-none"
+            />
+          </div>
+          <div className="flex items-center justify-between ps-12">
             <span className="text-xs text-[#3A5448] dark:text-[#B3B3B3] font-mono tabular-nums">
               {draft.length}/2000
             </span>
@@ -811,12 +972,6 @@ export const CommentsSection: React.FC<CommentsSectionProps> = ({
             </button>
           </div>
         </form>
-      ) : isDeltaEnv && deltaUser ? (
-        <div className="mb-6 p-4 rounded-lg border border-[#DDE4E0] dark:border-[#2A2A2A] bg-[#F4F6F5] dark:bg-[#181818] text-xs text-[#3A5448] dark:text-[#B3B3B3] leading-relaxed">
-          Signed in with Delta Account as{' '}
-          <span className="font-semibold text-[#081F16] dark:text-white">{deltaUser.username}</span>.
-          Posting new comments is temporarily unavailable until Delta-to-cloud session bridging is enabled.
-        </div>
       ) : (
         <div className="mb-6 p-4 rounded-lg border border-[#DDE4E0] dark:border-[#2A2A2A] bg-[#F4F6F5] dark:bg-[#181818] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <p className="text-sm text-[#3A5448] dark:text-[#B3B3B3]">{t('detail.signInToInteract')}</p>

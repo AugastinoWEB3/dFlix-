@@ -77,6 +77,7 @@ import {
   waitForPendingViewsReset,
 } from '../services/firestoreService';
 import { seedStarterCatalog } from '../services/seedService';
+import { fetchDeltaCloudLikeCounts } from '../services/deltaAuthService';
 import {
   estimateReadTime,
   formatCompactNumber,
@@ -264,6 +265,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({
         cv,
         vp,
         cf,
+        deltaCounts,
       ] = await Promise.all([
         fetchMovies(canQueryProtectedFirestore).catch(() => []),
         fetchSeriesList(canQueryProtectedFirestore).catch(() => []),
@@ -280,13 +282,14 @@ export const AdminPage: React.FC<AdminPageProps> = ({
         canQueryProtectedFirestore ? fetchContentViewsForAdmin().catch(() => []) : Promise.resolve([]),
         fetchVipPlans(canQueryProtectedFirestore).catch(() => []),
         fetchSystemConfig().catch(() => null),
+        fetchDeltaCloudLikeCounts().catch(() => ({} as Record<string, number>)),
       ]);
-      setMovies(mv);
-      setSeriesList(sr);
+      setMovies(mv.map((m) => ({ ...m, likesCount: (m.likesCount || 0) + (deltaCounts[`movie_${m.id}`] || 0) })));
+      setSeriesList(sr.map((s) => ({ ...s, likesCount: (s.likesCount || 0) + (deltaCounts[`series_${s.id}`] || 0) })));
       setSeasons(sn);
-      setEpisodes(ep);
-      setVideos(vd);
-      setNews(nw);
+      setEpisodes(ep.map((e) => ({ ...e, likesCount: (e.likesCount || 0) + (deltaCounts[`episode_${e.id}`] || 0) })));
+      setVideos(vd.map((v) => ({ ...v, likesCount: (v.likesCount || 0) + (deltaCounts[`video_${v.id}`] || 0) })));
+      setNews(nw.map((n) => ({ ...n, likesCount: (n.likesCount || 0) + (deltaCounts[`news_${n.id}`] || 0) })));
       setBanners(hb);
       setCategories(ct);
       setGenres(gn);

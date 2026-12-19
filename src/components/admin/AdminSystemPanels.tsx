@@ -41,7 +41,12 @@ import {
   saveVipPlan,
   updateUserVipByAdmin,
 } from '../../services/firestoreService';
-import { fetchDeltaUsersForAdmin } from '../../services/deltaAuthService';
+import {
+  deleteDeltaCloudComment,
+  fetchAllDeltaCloudCommentsForAdmin,
+  fetchDeltaUsersForAdmin,
+  moderateDeltaCloudComment,
+} from '../../services/deltaAuthService';
 import { useAuth } from '../../context/AuthContext';
 import { useI18n } from '../../i18n/i18nContext';
 import type {
@@ -866,13 +871,50 @@ export const CommentsModerationPanel: React.FC<{
   onRefresh: () => Promise<void>;
   onNotify: (msg: string) => void;
 }> = ({ comments, onRefresh, onNotify }) => {
+  const { getAdminBearerToken, isContentAdmin } = useAuth();
   const { t, formatDate } = useI18n();
   const [filter, setFilter] = useState<'all' | 'visible' | 'hidden'>('all');
   const [deleteTarget, setDeleteTarget] = useState<CommentItem | null>(null);
+  const [deltaComments, setDeltaComments] = useState<CommentItem[]>([]);
+
+  const loadDeltaComments = useCallback(async () => {
+    if (!isContentAdmin) return;
+    try {
+      const token = await getAdminBearerToken();
+      if (!token) return;
+      const items = await fetchAllDeltaCloudCommentsForAdmin(token);
+      setDeltaComments(items.map((item) => ({ ...item, source: 'delta_cloud' as const })));
+    } catch {
+      // Keep Firestore comments available even if backend is unreachable
+    }
+  }, [getAdminBearerToken, isContentAdmin]);
+
+  useEffect(() => {
+    void loadDeltaComments();
+  }, [loadDeltaComments]);
+
+  const combinedComments = useMemo(() => {
+    const map = new Map<string, CommentItem>();
+    comments.forEach((c) => map.set(c.id, { ...c, source: c.source || 'firestore' }));
+    deltaComments.forEach((c) => map.set(c.id, { ...c, source: 'delta_cloud' }));
+    return Array.from(map.values()).sort((a, b) => {
+      const getMs = (item: CommentItem) => {
+        const ts = item.createdAt as unknown as { toMillis?: () => number; seconds?: number } | null;
+        if (ts && typeof ts.toMillis === 'function') return ts.toMillis();
+        if (ts && typeof ts.seconds === 'number') return ts.seconds * 1000;
+        if (item.createdAtIso) {
+          const parsed = Date.parse(item.createdAtIso);
+          if (!Number.isNaN(parsed)) return parsed;
+        }
+        return 0;
+      };
+      return getMs(b) - getMs(a);
+    });
+  }, [comments, deltaComments]);
 
   const shown = useMemo(
-    () => (filter === 'all' ? comments : comments.filter((c) => c.status === filter)),
-    [comments, filter]
+    () => (filter === 'all' ? combinedComments : combinedComments.filter((c) => c.status === filter)),
+    [combinedComments, filter]
   );
 
   return (
@@ -880,7 +922,9 @@ export const CommentsModerationPanel: React.FC<{
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 className="font-display text-2xl font-bold">{t('admin.comments')}</h2>
-          <p className="text-xs text-[#3A5448] dark:text-[#B3B3B3] tabular-nums">{comments.length} total comments</p>
+          <p className="text-xs text-[#3A5448] dark:text-[#B3B3B3] tabular-nums">
+            {combinedComments.length} total comments
+          </p>
         </div>
         <div className="inline-flex p-1 rounded-lg bg-[#F4F6F5] dark:bg-[#181818] border border-[#DDE4E0] dark:border-[#2A2A2A]">
           {(['all', 'visible', 'hidden'] as const).map((st) => (
@@ -910,10 +954,22 @@ export const CommentsModerationPanel: React.FC<{
               <div className="min-w-0 space-y-1">
                 <div className="flex flex-wrap items-center gap-2 text-xs">
                   <span className="font-semibold">{c.authorName}</span>
+                  {(c.authorUid || c.authorDid) && (
+                    <span className="text-[11px] font-mono text-[#3A5448] dark:text-[#B3B3B3]">
+                      {c.authorUid ? `UID: ${c.authorUid}` : `DID: ${c.authorDid}`}
+                    </span>
+                  )}
                   <span className="text-[#3A5448] dark:text-[#B3B3B3]">
                     on <span className="uppercase">{c.contentType}</span> ·{' '}
-                    {c.createdAt?.toDate ? formatDate(c.createdAt.toDate()) : ''}
+                    {c.createdAt?.toDate
+                      ? formatDate(c.createdAt.toDate())
+                      : c.createdAtIso
+                        ? formatDate(c.createdAtIso)
+                        : ''}
                   </span>
+                  {c.source === 'delta_cloud' && (
+                    <span className="text-[10px] font-mono uppercase text-[#FF7A00]">Delta</span>
+                  )}
                   <span
                     className={`text-[11px] font-semibold uppercase ${
                       c.status === 'visible' ? 'text-green-600 dark:text-green-400' : 'text-[#FF7A00]'
@@ -929,9 +985,20 @@ export const CommentsModerationPanel: React.FC<{
                   type="button"
                   onClick={async () => {
                     const next = c.status === 'visible' ? 'hidden' : 'visible';
-                    await moderateComment(c.id, next);
-                    await onRefresh();
-                    onNotify(`Comment marked ${next}.`);
+                    try {
+                      if (c.source === 'delta_cloud') {
+                        const token = await getAdminBearerToken();
+                        if (!token) throw new Error('Administrator authorization required.');
+                        await moderateDeltaCloudComment(token, c.id, next);
+                        await loadDeltaComments();
+                      } else {
+                        await moderateComment(c.id, next);
+                        await onRefresh();
+                      }
+                      onNotify(`Comment marked ${next}.`);
+                    } catch (err) {
+                      onNotify(err instanceof Error ? err.message : t('error.generic'));
+                    }
                   }}
                   className="px-2.5 py-1.5 rounded-lg border border-[#DDE4E0] dark:border-[#2A2A2A] hover:border-[#FF7A00] text-xs font-semibold"
                 >
@@ -957,10 +1024,22 @@ export const CommentsModerationPanel: React.FC<{
         onCancel={() => setDeleteTarget(null)}
         onConfirm={async () => {
           if (!deleteTarget) return;
-          await deleteComment(deleteTarget.id);
-          setDeleteTarget(null);
-          await onRefresh();
-          onNotify('Comment permanently deleted.');
+          try {
+            if (deleteTarget.source === 'delta_cloud') {
+              const token = await getAdminBearerToken();
+              if (!token) throw new Error('Administrator authorization required.');
+              await deleteDeltaCloudComment(token, deleteTarget.id);
+              await loadDeltaComments();
+            } else {
+              await deleteComment(deleteTarget.id);
+              await onRefresh();
+            }
+            setDeleteTarget(null);
+            onNotify('Comment permanently deleted.');
+          } catch (err) {
+            setDeleteTarget(null);
+            onNotify(err instanceof Error ? err.message : t('error.generic'));
+          }
         }}
       />
     </div>

@@ -29,6 +29,21 @@ export function safeUrl(raw: string | undefined | null): string {
   }
 }
 
+/**
+ * Validates profile avatar URLs, additionally allowing safe base64 raster image data URIs
+ * returned by the official Delta SDK (`listAvatarNickname` / `getDAppAcctInfo`).
+ * Explicitly blocks SVG, HTML, javascript:, and non-image data URIs.
+ */
+export function safeAvatarUrl(raw: string | undefined | null): string {
+  if (!raw) return '';
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  if (/^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=\s]+$/i.test(trimmed)) {
+    return trimmed.replace(/\s+/g, '').slice(0, 65536);
+  }
+  return safeUrl(trimmed);
+}
+
 export function sanitizeHtml(dirty: string): string {
   return DOMPurify.sanitize(dirty, {
     ALLOWED_TAGS: [

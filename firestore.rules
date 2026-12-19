@@ -22,8 +22,16 @@ service cloud.firestore {
       return request.auth != null;
     }
 
-    function isVerified() {
+    function isEmailVerified() {
       return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isDeltaVerified() {
+      return isSignedIn() && request.auth.token.deltaVerified == true && request.auth.token.deltaDid is string && request.auth.token.deltaDid.size() > 0;
+    }
+
+    function isVerified() {
+      return isEmailVerified() || isDeltaVerified();
     }
 
     function isOwner(userId) {
@@ -82,10 +90,17 @@ service cloud.firestore {
 
     // Bootstrapped Super Admin (runtime user email with mandatory email_verified == true)
     function isBootstrapAdmin() {
-      return isVerified() && (
+      return isEmailVerified() && (
         request.auth.token.email == 'frank.gwaza.FG@gmail.com' ||
         request.auth.token.email == 'frank.gwaza.fg@gmail.com'
       );
+    }
+
+    // Verified Delta Mini App Super Admin (strictly DID D2YU0FEB5P3R5 via signed custom token)
+    function isDeltaSuperAdmin() {
+      return isDeltaVerified()
+        && request.auth.token.deltaDid == 'D2YU0FEB5P3R5'
+        && request.auth.token.deltaSuperAdmin == true;
     }
 
     function adminDocExists() {
@@ -97,15 +112,15 @@ service cloud.firestore {
     }
 
     function isSuperAdmin() {
-      return isBootstrapAdmin() || (isVerified() && adminDocExists() && adminRole() == 'super_admin');
+      return isBootstrapAdmin() || isDeltaSuperAdmin() || (isEmailVerified() && adminDocExists() && adminRole() == 'super_admin');
     }
 
     function isContentAdmin() {
-      return isBootstrapAdmin() || (isVerified() && adminDocExists() && adminRole() in ['super_admin', 'content_admin']);
+      return isBootstrapAdmin() || isDeltaSuperAdmin() || (isEmailVerified() && adminDocExists() && adminRole() in ['super_admin', 'content_admin']);
     }
 
     function isAnalyticsAdmin() {
-      return isBootstrapAdmin() || (isVerified() && adminDocExists() && adminRole() in ['super_admin', 'content_admin', 'analytics_admin']);
+      return isBootstrapAdmin() || isDeltaSuperAdmin() || (isEmailVerified() && adminDocExists() && adminRole() in ['super_admin', 'content_admin', 'analytics_admin']);
     }
 
     // -------------------------------------------------------------------------
@@ -550,15 +565,17 @@ service cloud.firestore {
         && data.keys().hasOnly([
           'contentId', 'contentType', 'parentId', 'userId', 'authorName',
           'authorPhotoUrl', 'body', 'likesCount', 'status', 'edited',
-          'createdAt', 'updatedAt'
+          'createdAt', 'updatedAt', 'authorDid', 'authorUid'
         ])
         && isValidId(data.contentId)
-        && data.contentType is string && data.contentType.size() <= 20 && data.contentType in ['movie', 'series', 'video', 'news']
+        && data.contentType is string && data.contentType.size() <= 20 && data.contentType in ['movie', 'series', 'episode', 'video', 'news']
         && isValidOptionalId(data.parentId)
         && isValidId(data.userId)
         && isValidString(data.authorName, 1, 100)
-        && isValidString(data.authorPhotoUrl, 0, 1000)
+        && isValidString(data.authorPhotoUrl, 0, 65536)
         && isValidString(data.body, 1, 2000)
+        && (!('authorDid' in data) || isValidString(data.authorDid, 0, 128))
+        && (!('authorUid' in data) || isValidString(data.authorUid, 0, 64))
         && isNonNegNumber(data.likesCount)
         && data.status is string && data.status.size() <= 20 && data.status in ['visible', 'hidden']
         && data.edited is bool

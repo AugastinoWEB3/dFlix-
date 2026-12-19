@@ -21,6 +21,7 @@ import { LandscapeCard } from '../components/ContentCard';
 import { CommentsSection } from '../components/CommentsSection';
 import { useUniqueContentView } from '../hooks/useUniqueContentView';
 import { fetchNewsById, toggleLike } from '../services/firestoreService';
+import { toggleDeltaCloudLike } from '../services/deltaAuthService';
 import {
   computeArticleSourceVersion,
   getCachedArticleTranslation,
@@ -237,7 +238,9 @@ interface NewsDetailPageProps {
   viewsResetEpoch?: number;
   allArticles: NewsArticle[];
   likedIds: Set<string>;
+  deltaLikeCounts?: Record<string, number>;
   onLikeChanged: (likeKey: string, liked: boolean) => void;
+  onDeltaLikeCountChanged?: (countKey: string, totalDeltaLikes: number) => void;
   onNavigate: (route: AppRoute) => void;
   onRequireAuth: () => void;
   onNotify: (msg: string) => void;
@@ -249,13 +252,15 @@ export const NewsDetailPage: React.FC<NewsDetailPageProps> = ({
   viewsResetEpoch = 0,
   allArticles,
   likedIds,
+  deltaLikeCounts = {},
   onLikeChanged,
+  onDeltaLikeCountChanged,
   onNavigate,
   onRequireAuth,
   onNotify,
   onContentViewed,
 }) => {
-  const { user } = useAuth();
+  const { user, deltaSessionToken, isCloudSessionReady, effectiveLikeOwnerId } = useAuth();
   const { t, formatDate, formatNumber, languages } = useI18n();
   const allArticlesRef = useRef(allArticles);
   allArticlesRef.current = allArticles;
@@ -265,6 +270,7 @@ export const NewsDetailPage: React.FC<NewsDetailPageProps> = ({
   const [loading, setLoading] = useState(!article);
   const [lightboxIdx, setLightboxIdx] = useState<number | null>(null);
   const [copied, setCopied] = useState(false);
+  const [likingArticle, setLikingArticle] = useState(false);
 
   // Article Translation State (strictly scoped to NewsDetailPage)
   const [translateMenuOpen, setTranslateMenuOpen] = useState(false);
@@ -542,7 +548,8 @@ export const NewsDetailPage: React.FC<NewsDetailPageProps> = ({
     );
   }
 
-  const isLiked = user ? likedIds.has(`${user.uid}_news_${article.id}`) : false;
+  const isLiked = effectiveLikeOwnerId ? likedIds.has(`${effectiveLikeOwnerId}_news_${article.id}`) : false;
+  const displayedArticleLikes = (article.likesCount || 0) + (deltaLikeCounts[`news_${article.id}`] || 0);
 
   const handleShare = async () => {
     const url = window.location.href;
@@ -597,7 +604,7 @@ export const NewsDetailPage: React.FC<NewsDetailPageProps> = ({
             <span className="font-semibold">{article.author}</span>
             <span className="mx-2 text-[#83A392] dark:text-[#B3B3B3]">·</span>
             <span className="text-xs font-mono tabular-nums text-[#3A5448] dark:text-[#B3B3B3]">
-              {formatNumber(article.viewsCount)} {t('detail.views')} · {formatNumber(article.likesCount)} {t('detail.likes')}
+              {formatNumber(article.viewsCount)} {t('detail.views')} · {formatNumber(displayedArticleLikes)} {t('detail.likes')}
             </span>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -717,15 +724,32 @@ export const NewsDetailPage: React.FC<NewsDetailPageProps> = ({
 
             <button
               type="button"
+              disabled={likingArticle}
               onClick={async () => {
-                if (!user) return onRequireAuth();
-                const nowLiked = await toggleLike('news', article.id);
-                onLikeChanged(`${user.uid}_news_${article.id}`, nowLiked);
-                setArticle((prev) =>
-                  prev ? { ...prev, likesCount: Math.max(0, prev.likesCount + (nowLiked ? 1 : -1)) } : prev
-                );
+                if (likingArticle) return;
+                if (!isCloudSessionReady || !effectiveLikeOwnerId) return onRequireAuth();
+                setLikingArticle(true);
+                try {
+                  if (user) {
+                    const nowLiked = await toggleLike('news', article.id);
+                    onLikeChanged(`${effectiveLikeOwnerId}_news_${article.id}`, nowLiked);
+                    setArticle((prev) =>
+                      prev ? { ...prev, likesCount: Math.max(0, prev.likesCount + (nowLiked ? 1 : -1)) } : prev
+                    );
+                  } else if (deltaSessionToken) {
+                    const res = await toggleDeltaCloudLike(deltaSessionToken, 'news', article.id);
+                    onLikeChanged(res.likeKey, res.liked);
+                    onDeltaLikeCountChanged?.(`news_${article.id}`, res.totalDeltaLikes);
+                  } else {
+                    onRequireAuth();
+                  }
+                } catch (err) {
+                  onNotify(err instanceof Error ? err.message : t('error.generic'));
+                } finally {
+                  setLikingArticle(false);
+                }
               }}
-              className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold border transition-colors ${
+              className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold border transition-colors disabled:opacity-60 ${
                 isLiked
                   ? 'bg-[#FF7A00] border-[#FF7A00] text-white'
                   : 'border-[#DDE4E0] dark:border-[#2A2A2A] hover:border-[#FF7A00]'

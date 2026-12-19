@@ -141,6 +141,7 @@ interface DeltaAuthRecord {
   uid: string;
   username: string;
   avatar: string;
+  balance?: string;
   cCode: string;
   roles: string[];
   accCanisterId: string;
@@ -151,6 +152,112 @@ interface DeltaAuthRecord {
   firstAuthenticatedAt: string;
   lastAuthenticatedAt: string;
   authCount: number;
+}
+
+type DeltaCommentContentType = 'movie' | 'series' | 'episode' | 'video' | 'news';
+type DeltaLikeContentType = DeltaCommentContentType | 'comment';
+
+interface DeltaCloudComment {
+  id: string;
+  contentId: string;
+  contentType: DeltaCommentContentType;
+  parentId: string;
+  userId: string;
+  authorDid: string;
+  authorUid: string;
+  authorName: string;
+  authorPhotoUrl: string;
+  body: string;
+  likesCount: number;
+  status: 'visible' | 'hidden';
+  edited: boolean;
+  source: 'delta_cloud';
+  createdAtIso: string;
+  updatedAtIso: string;
+}
+
+interface DeltaCloudLike {
+  key: string;
+  userId: string;
+  did: string;
+  contentType: DeltaLikeContentType;
+  contentId: string;
+  createdAtIso: string;
+}
+
+interface FirebaseServiceAccount {
+  client_email: string;
+  private_key: string;
+  project_id?: string;
+}
+
+let cachedServiceAccount: { raw: string; parsed: FirebaseServiceAccount | null } | null = null;
+function getFirebaseServiceAccount(): FirebaseServiceAccount | null {
+  const raw = (process.env.FIREBASE_SERVICE_ACCOUNT_JSON || '').trim();
+  if (!raw) return null;
+  if (cachedServiceAccount && cachedServiceAccount.raw === raw) {
+    return cachedServiceAccount.parsed;
+  }
+  try {
+    const parsed = JSON.parse(raw) as Partial<FirebaseServiceAccount>;
+    if (
+      typeof parsed.client_email === 'string' &&
+      parsed.client_email.includes('@') &&
+      typeof parsed.private_key === 'string' &&
+      parsed.private_key.includes('BEGIN PRIVATE KEY')
+    ) {
+      const sa: FirebaseServiceAccount = {
+        client_email: parsed.client_email.trim(),
+        private_key: parsed.private_key.replace(/\\n/g, '\n'),
+        project_id: typeof parsed.project_id === 'string' ? parsed.project_id.trim() : FIREBASE_PROJECT_ID,
+      };
+      cachedServiceAccount = { raw, parsed: sa };
+      return sa;
+    }
+  } catch (err) {
+    console.error('Invalid FIREBASE_SERVICE_ACCOUNT_JSON:', err instanceof Error ? err.message : String(err));
+  }
+  cachedServiceAccount = { raw, parsed: null };
+  return null;
+}
+
+/**
+ * Signs an official Firebase Custom Auth token (RS256 JWT) strictly for an already-verified
+ * Delta identity when FIREBASE_SERVICE_ACCOUNT_JSON is configured on the backend server.
+ * Format matches Firebase Admin SDK createCustomToken specification exactly.
+ */
+function mintFirebaseCustomToken(record: DeltaAuthRecord): string | null {
+  const sa = getFirebaseServiceAccount();
+  if (!sa) return null;
+  try {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const header = base64UrlEncode(JSON.stringify({ alg: 'RS256', typ: 'JWT' }));
+    const uid = `delta_${record.did}`.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 128);
+    const payload = base64UrlEncode(
+      JSON.stringify({
+        iss: sa.client_email,
+        sub: sa.client_email,
+        aud: 'https://identitytoolkit.googleapis.com/google.identity.identitytoolkit.v1.IdentityToolkit',
+        iat: nowSec,
+        exp: nowSec + 3600,
+        uid,
+        claims: {
+          deltaVerified: true,
+          deltaDid: record.did,
+          deltaUid: record.uid,
+          deltaSuperAdmin: record.did === DELTA_SUPER_ADMIN_DID,
+        },
+      })
+    );
+    const signer = crypto.createSign('RSA-SHA256');
+    signer.update(`${header}.${payload}`);
+    signer.end();
+    const signature = signer.sign(sa.private_key, 'base64url');
+    return `${header}.${payload}.${signature}`;
+  } catch (err) {
+    console.error('Failed to mint Firebase custom token:', err instanceof Error ? err.message : String(err));
+    return null;
+  }
 }
 
 interface DeltaSessionPayload {
@@ -252,8 +359,8 @@ function sanitizeAvatarUrl(raw: string): string {
   if (trimmed.startsWith('https://') || trimmed.startsWith('http://') || trimmed.startsWith('./')) {
     return trimmed.slice(0, 1024);
   }
-  if (/^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/.test(trimmed)) {
-    return trimmed.slice(0, 65536);
+  if (/^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=\s]+$/i.test(trimmed)) {
+    return trimmed.replace(/\s+/g, '').slice(0, 65536);
   }
   return '';
 }
@@ -328,6 +435,125 @@ function saveDeltaRecordsToDisk(): void {
 }
 
 loadDeltaRecordsFromDisk();
+
+const DELTA_INTERACTIONS_FILE = (
+  process.env.DELTA_INTERACTIONS_FILE ||
+  (DELTA_RECORDS_FILE ? path.join(path.dirname(DELTA_RECORDS_FILE), 'delta-interactions.json') : '')
+).trim();
+
+const deltaCommentsById = new Map<string, DeltaCloudComment>();
+const deltaLikesByKey = new Map<string, DeltaCloudLike>();
+
+const VALID_COMMENT_CONTENT_TYPES = new Set<DeltaCommentContentType>([
+  'movie',
+  'series',
+  'episode',
+  'video',
+  'news',
+]);
+const VALID_LIKE_CONTENT_TYPES = new Set<DeltaLikeContentType>([
+  'movie',
+  'series',
+  'episode',
+  'video',
+  'news',
+  'comment',
+]);
+
+function isSafeInteractionId(id: string): boolean {
+  return /^[a-zA-Z0-9_-]{1,128}$/.test(id);
+}
+
+function loadDeltaInteractionsFromDisk(): void {
+  if (!DELTA_INTERACTIONS_FILE) return;
+  try {
+    if (!fs.existsSync(DELTA_INTERACTIONS_FILE)) return;
+    const raw = fs.readFileSync(DELTA_INTERACTIONS_FILE, 'utf8');
+    const parsed = JSON.parse(raw) as { comments?: unknown; likes?: unknown };
+    if (Array.isArray(parsed.comments)) {
+      for (const item of parsed.comments) {
+        if (
+          item &&
+          typeof item.id === 'string' &&
+          typeof item.contentId === 'string' &&
+          VALID_COMMENT_CONTENT_TYPES.has(item.contentType) &&
+          typeof item.authorDid === 'string' &&
+          typeof item.body === 'string'
+        ) {
+          deltaCommentsById.set(item.id, {
+            id: item.id,
+            contentId: item.contentId,
+            contentType: item.contentType,
+            parentId: typeof item.parentId === 'string' ? item.parentId : '',
+            userId: `delta_${item.authorDid}`,
+            authorDid: item.authorDid,
+            authorUid: typeof item.authorUid === 'string' ? item.authorUid : '',
+            authorName: typeof item.authorName === 'string' && item.authorName.trim() ? item.authorName.trim().slice(0, 100) : item.authorDid,
+            authorPhotoUrl: typeof item.authorPhotoUrl === 'string' ? sanitizeAvatarUrl(item.authorPhotoUrl) : '',
+            body: item.body.trim().slice(0, 2000),
+            likesCount: typeof item.likesCount === 'number' && Number.isFinite(item.likesCount) && item.likesCount >= 0 ? Math.floor(item.likesCount) : 0,
+            status: item.status === 'hidden' ? 'hidden' : 'visible',
+            edited: Boolean(item.edited),
+            source: 'delta_cloud',
+            createdAtIso: typeof item.createdAtIso === 'string' ? item.createdAtIso : new Date().toISOString(),
+            updatedAtIso: typeof item.updatedAtIso === 'string' ? item.updatedAtIso : new Date().toISOString(),
+          });
+        }
+      }
+    }
+    if (Array.isArray(parsed.likes)) {
+      for (const item of parsed.likes) {
+        if (
+          item &&
+          typeof item.did === 'string' &&
+          typeof item.contentId === 'string' &&
+          VALID_LIKE_CONTENT_TYPES.has(item.contentType)
+        ) {
+          const userId = `delta_${item.did}`;
+          const key = `${userId}_${item.contentType}_${item.contentId}`;
+          deltaLikesByKey.set(key, {
+            key,
+            userId,
+            did: item.did,
+            contentType: item.contentType,
+            contentId: item.contentId,
+            createdAtIso: typeof item.createdAtIso === 'string' ? item.createdAtIso : new Date().toISOString(),
+          });
+        }
+      }
+    }
+  } catch (err) {
+    console.error('Failed to load Delta interactions:', err instanceof Error ? err.message : String(err));
+  }
+}
+
+function saveDeltaInteractionsToDisk(): void {
+  if (!DELTA_INTERACTIONS_FILE) return;
+  try {
+    const dir = path.dirname(DELTA_INTERACTIONS_FILE);
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
+    const tmpPath = `${DELTA_INTERACTIONS_FILE}.tmp`;
+    fs.writeFileSync(
+      tmpPath,
+      JSON.stringify(
+        {
+          comments: Array.from(deltaCommentsById.values()),
+          likes: Array.from(deltaLikesByKey.values()),
+        },
+        null,
+        2
+      ),
+      'utf8'
+    );
+    fs.renameSync(tmpPath, DELTA_INTERACTIONS_FILE);
+  } catch (err) {
+    console.error('Failed to persist Delta interactions:', err instanceof Error ? err.message : String(err));
+  }
+}
+
+loadDeltaInteractionsFromDisk();
 
 function upsertDeltaRecord(params: {
   did: string;
@@ -787,16 +1013,21 @@ async function handleDeltaAuth(req: Request, res: Response): Promise<void> {
     appId: effectiveAppId,
   });
   const sessionToken = signDeltaSession(record);
+  const firebaseCustomToken = mintFirebaseCustomToken(record);
+  const cloudBridgeMode = firebaseCustomToken ? 'firebase_custom_token' : 'render_session_bridge';
 
   res.json({
     verified: true,
     verificationStatus: 'verified',
     sessionToken,
+    cloudBridgeMode,
+    ...(firebaseCustomToken ? { firebaseCustomToken } : {}),
     user: {
       did: record.did,
       uid: record.uid,
       username: record.username,
       avatar: record.avatar,
+      balance: record.balance,
       cCode: record.cCode,
       roles: record.roles,
       accCanisterId: record.accCanisterId,
@@ -824,26 +1055,427 @@ function handleDeltaSession(req: Request, res: Response): void {
     return;
   }
   const record = deltaRecordsByDid.get(session.did);
+  const effectiveRecord: DeltaAuthRecord = record || {
+    did: session.did,
+    uid: session.uid,
+    username: session.username,
+    avatar: '',
+    cCode: '',
+    roles: [],
+    accCanisterId: session.accCanisterId,
+    appId: session.appId,
+    authStatus: 'verified',
+    authSource: 'delta_miniapp',
+    isSuperAdmin: session.did === DELTA_SUPER_ADMIN_DID && session.isSuperAdmin,
+    firstAuthenticatedAt: new Date(session.iat).toISOString(),
+    lastAuthenticatedAt: new Date(session.iat).toISOString(),
+    authCount: 1,
+  };
+  const firebaseCustomToken = mintFirebaseCustomToken(effectiveRecord);
+  const cloudBridgeMode = firebaseCustomToken ? 'firebase_custom_token' : 'render_session_bridge';
+  // Renew HMAC session token safely when requested
+  const renewedSessionToken = signDeltaSession(effectiveRecord);
+
   res.json({
     verified: true,
+    sessionToken: renewedSessionToken,
+    cloudBridgeMode,
+    ...(firebaseCustomToken ? { firebaseCustomToken } : {}),
     user: {
-      did: session.did,
-      uid: record?.uid || session.uid,
-      username: record?.username || session.username,
-      avatar: record?.avatar || '',
-      cCode: record?.cCode || '',
-      roles: record?.roles || [],
-      accCanisterId: record?.accCanisterId || session.accCanisterId,
-      appId: record?.appId || session.appId,
+      did: effectiveRecord.did,
+      uid: effectiveRecord.uid,
+      username: effectiveRecord.username,
+      avatar: effectiveRecord.avatar,
+      balance: effectiveRecord.balance,
+      cCode: effectiveRecord.cCode,
+      roles: effectiveRecord.roles,
+      accCanisterId: effectiveRecord.accCanisterId,
+      appId: effectiveRecord.appId,
       verified: true,
-      isSuperAdmin: session.did === DELTA_SUPER_ADMIN_DID && session.isSuperAdmin,
+      isSuperAdmin: effectiveRecord.did === DELTA_SUPER_ADMIN_DID && session.isSuperAdmin,
       authStatus: 'verified',
       authSource: 'delta_miniapp',
-      firstAuthenticatedAt: record?.firstAuthenticatedAt || new Date(session.iat).toISOString(),
-      lastAuthenticatedAt: record?.lastAuthenticatedAt || new Date(session.iat).toISOString(),
-      authCount: record?.authCount || 1,
+      firstAuthenticatedAt: effectiveRecord.firstAuthenticatedAt,
+      lastAuthenticatedAt: effectiveRecord.lastAuthenticatedAt,
+      authCount: effectiveRecord.authCount,
     },
   });
+}
+
+function handleDeltaProfileUpdate(req: Request, res: Response): void {
+  const token = extractBearerToken(req);
+  if (!token) {
+    res.status(401).json({ error: 'Delta session token is required.' });
+    return;
+  }
+  const session = verifyDeltaSession(token);
+  if (!session) {
+    res.status(401).json({ error: 'Invalid or expired Delta session.' });
+    return;
+  }
+  const body = (req.body || {}) as { nickname?: unknown; avatar?: unknown; balance?: unknown };
+  const existing = deltaRecordsByDid.get(session.did);
+  const cleanNickname =
+    typeof body.nickname === 'string' && body.nickname.trim()
+      ? body.nickname.trim().slice(0, 80)
+      : existing?.username || session.username;
+  const cleanAvatar =
+    typeof body.avatar === 'string'
+      ? sanitizeAvatarUrl(body.avatar) || existing?.avatar || ''
+      : existing?.avatar || '';
+  const cleanBalance =
+    typeof body.balance === 'string' || typeof body.balance === 'number'
+      ? String(body.balance).trim().slice(0, 48)
+      : existing?.balance;
+
+  const updated: DeltaAuthRecord = {
+    did: session.did,
+    uid: existing?.uid || session.uid,
+    username: cleanNickname,
+    avatar: cleanAvatar,
+    ...(cleanBalance !== undefined ? { balance: cleanBalance } : {}),
+    cCode: existing?.cCode || '',
+    roles: existing?.roles || [],
+    accCanisterId: existing?.accCanisterId || session.accCanisterId,
+    appId: existing?.appId || session.appId,
+    authStatus: 'verified',
+    authSource: 'delta_miniapp',
+    isSuperAdmin: session.did === DELTA_SUPER_ADMIN_DID && session.isSuperAdmin,
+    firstAuthenticatedAt: existing?.firstAuthenticatedAt || new Date(session.iat).toISOString(),
+    lastAuthenticatedAt: existing?.lastAuthenticatedAt || new Date().toISOString(),
+    authCount: existing?.authCount || 1,
+  };
+
+  deltaRecordsByDid.set(session.did, updated);
+  saveDeltaRecordsToDisk();
+
+  // Keep existing comments by this verified DID visually consistent with the latest avatar/nickname
+  const ownerUserId = `delta_${session.did}`;
+  let touchedComments = false;
+  for (const comment of deltaCommentsById.values()) {
+    if (comment.userId === ownerUserId) {
+      if (comment.authorName !== updated.username || comment.authorPhotoUrl !== updated.avatar) {
+        comment.authorName = updated.username;
+        comment.authorPhotoUrl = updated.avatar;
+        touchedComments = true;
+      }
+    }
+  }
+  if (touchedComments) {
+    saveDeltaInteractionsToDisk();
+  }
+
+  res.json({
+    ok: true,
+    user: {
+      did: updated.did,
+      uid: updated.uid,
+      username: updated.username,
+      avatar: updated.avatar,
+      balance: updated.balance,
+      cCode: updated.cCode,
+      roles: updated.roles,
+      accCanisterId: updated.accCanisterId,
+      appId: updated.appId,
+      verified: true,
+      isSuperAdmin: updated.isSuperAdmin,
+      authStatus: updated.authStatus,
+      authSource: updated.authSource,
+      firstAuthenticatedAt: updated.firstAuthenticatedAt,
+      lastAuthenticatedAt: updated.lastAuthenticatedAt,
+      authCount: updated.authCount,
+    },
+  });
+}
+
+async function isAuthorizedModerator(req: Request): Promise<boolean> {
+  const token = extractBearerToken(req);
+  if (!token) return false;
+  const deltaSession = verifyDeltaSession(token);
+  if (deltaSession) {
+    return deltaSession.did === DELTA_SUPER_ADMIN_DID && deltaSession.isSuperAdmin === true;
+  }
+  return verifyFirebaseSuperAdminToken(token);
+}
+
+async function handleGetDeltaComments(req: Request, res: Response): Promise<void> {
+  const contentType = String(req.query.contentType || '').trim() as DeltaCommentContentType;
+  const contentId = String(req.query.contentId || '').trim();
+  const includeHiddenRequested = String(req.query.includeHidden || '') === 'true';
+
+  if (!VALID_COMMENT_CONTENT_TYPES.has(contentType) || !isSafeInteractionId(contentId)) {
+    res.status(400).json({ error: 'Valid contentType and contentId are required.' });
+    return;
+  }
+
+  const canSeeHidden = includeHiddenRequested ? await isAuthorizedModerator(req) : false;
+  const comments = Array.from(deltaCommentsById.values())
+    .filter(
+      (c) =>
+        c.contentType === contentType &&
+        c.contentId === contentId &&
+        (canSeeHidden || c.status === 'visible')
+    )
+    .sort((a, b) => Date.parse(b.createdAtIso) - Date.parse(a.createdAtIso));
+
+  res.json({ comments });
+}
+
+async function handleAdminGetAllDeltaComments(req: Request, res: Response): Promise<void> {
+  const token = extractBearerToken(req);
+  if (!token) {
+    res.status(401).json({ error: 'Administrator authentication is required.' });
+    return;
+  }
+  const authorized = await isAuthorizedModerator(req);
+  if (!authorized) {
+    res.status(403).json({ error: 'Forbidden: Admin authorization required.' });
+    return;
+  }
+  const comments = Array.from(deltaCommentsById.values()).sort(
+    (a, b) => Date.parse(b.createdAtIso) - Date.parse(a.createdAtIso)
+  );
+  res.json({ comments });
+}
+
+function handleCreateDeltaComment(req: Request, res: Response): void {
+  const token = extractBearerToken(req);
+  if (!token) {
+    res.status(401).json({ error: 'Verified Delta session required to post comments.' });
+    return;
+  }
+  const session = verifyDeltaSession(token);
+  if (!session) {
+    res.status(401).json({ error: 'Invalid or expired Delta session. Please sign in again.' });
+    return;
+  }
+
+  const body = (req.body || {}) as {
+    contentType?: unknown;
+    contentId?: unknown;
+    parentId?: unknown;
+    body?: unknown;
+  };
+  const contentType = String(body.contentType || '').trim() as DeltaCommentContentType;
+  const contentId = String(body.contentId || '').trim();
+  const parentId = typeof body.parentId === 'string' ? body.parentId.trim() : '';
+  const text = typeof body.body === 'string' ? body.body.trim().slice(0, 2000) : '';
+
+  if (!VALID_COMMENT_CONTENT_TYPES.has(contentType) || !isSafeInteractionId(contentId)) {
+    res.status(400).json({ error: 'Valid contentType and contentId are required.' });
+    return;
+  }
+  if (parentId && !isSafeInteractionId(parentId)) {
+    res.status(400).json({ error: 'Invalid parent comment identifier.' });
+    return;
+  }
+  if (!text) {
+    res.status(400).json({ error: 'Comment text cannot be empty.' });
+    return;
+  }
+
+  const record = deltaRecordsByDid.get(session.did);
+  const nowIso = new Date().toISOString();
+  const id = `dcmt_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`;
+  const comment: DeltaCloudComment = {
+    id,
+    contentId,
+    contentType,
+    parentId,
+    userId: `delta_${session.did}`,
+    authorDid: session.did,
+    authorUid: record?.uid || session.uid,
+    authorName: record?.username || session.username,
+    authorPhotoUrl: record?.avatar || '',
+    body: text,
+    likesCount: 0,
+    status: 'visible',
+    edited: false,
+    source: 'delta_cloud',
+    createdAtIso: nowIso,
+    updatedAtIso: nowIso,
+  };
+
+  deltaCommentsById.set(id, comment);
+  saveDeltaInteractionsToDisk();
+  res.status(201).json({ comment });
+}
+
+async function handlePatchDeltaComment(req: Request, res: Response): Promise<void> {
+  const token = extractBearerToken(req);
+  if (!token) {
+    res.status(401).json({ error: 'Authentication required.' });
+    return;
+  }
+  const commentId = String(req.params.id || '').trim();
+  const existing = deltaCommentsById.get(commentId);
+  if (!existing) {
+    res.status(404).json({ error: 'Comment not found.' });
+    return;
+  }
+
+  const deltaSession = verifyDeltaSession(token);
+  const isOwner = Boolean(deltaSession && existing.userId === `delta_${deltaSession.did}`);
+  const isModerator = deltaSession
+    ? deltaSession.did === DELTA_SUPER_ADMIN_DID && deltaSession.isSuperAdmin === true
+    : await verifyFirebaseSuperAdminToken(token);
+
+  if (!isOwner && !isModerator) {
+    res.status(403).json({ error: 'Forbidden: you cannot modify this comment.' });
+    return;
+  }
+
+  const body = (req.body || {}) as { body?: unknown; status?: unknown };
+  if (typeof body.body === 'string' && isOwner) {
+    const clean = body.body.trim().slice(0, 2000);
+    if (!clean) {
+      res.status(400).json({ error: 'Comment text cannot be empty.' });
+      return;
+    }
+    existing.body = clean;
+    existing.edited = true;
+    existing.updatedAtIso = new Date().toISOString();
+  }
+  if ((body.status === 'visible' || body.status === 'hidden') && isModerator) {
+    existing.status = body.status;
+    existing.updatedAtIso = new Date().toISOString();
+  }
+
+  deltaCommentsById.set(commentId, existing);
+  saveDeltaInteractionsToDisk();
+  res.json({ comment: existing });
+}
+
+async function handleDeleteDeltaComment(req: Request, res: Response): Promise<void> {
+  const token = extractBearerToken(req);
+  if (!token) {
+    res.status(401).json({ error: 'Authentication required.' });
+    return;
+  }
+  const commentId = String(req.params.id || '').trim();
+  const existing = deltaCommentsById.get(commentId);
+  if (!existing) {
+    res.status(404).json({ error: 'Comment not found.' });
+    return;
+  }
+
+  const deltaSession = verifyDeltaSession(token);
+  const isOwner = Boolean(deltaSession && existing.userId === `delta_${deltaSession.did}`);
+  const isModerator = deltaSession
+    ? deltaSession.did === DELTA_SUPER_ADMIN_DID && deltaSession.isSuperAdmin === true
+    : await verifyFirebaseSuperAdminToken(token);
+
+  if (!isOwner && !isModerator) {
+    res.status(403).json({ error: 'Forbidden: you cannot delete this comment.' });
+    return;
+  }
+
+  deltaCommentsById.delete(commentId);
+  for (const [id, c] of deltaCommentsById.entries()) {
+    if (c.parentId === commentId) {
+      deltaCommentsById.delete(id);
+    }
+  }
+  for (const [key, lk] of deltaLikesByKey.entries()) {
+    if (lk.contentType === 'comment' && lk.contentId === commentId) {
+      deltaLikesByKey.delete(key);
+    }
+  }
+  saveDeltaInteractionsToDisk();
+  res.json({ ok: true, deletedId: commentId });
+}
+
+function handleGetDeltaLikes(req: Request, res: Response): void {
+  const token = extractBearerToken(req);
+  if (!token) {
+    res.status(401).json({ error: 'Verified Delta session required.' });
+    return;
+  }
+  const session = verifyDeltaSession(token);
+  if (!session) {
+    res.status(401).json({ error: 'Invalid or expired Delta session.' });
+    return;
+  }
+  const prefix = `delta_${session.did}_`;
+  const likedKeys: string[] = [];
+  for (const key of deltaLikesByKey.keys()) {
+    if (key.startsWith(prefix)) {
+      likedKeys.push(key);
+    }
+  }
+  res.json({ likedKeys });
+}
+
+function handleGetDeltaLikeCounts(_req: Request, res: Response): void {
+  const counts: Record<string, number> = {};
+  for (const lk of deltaLikesByKey.values()) {
+    const bucket = `${lk.contentType}_${lk.contentId}`;
+    counts[bucket] = (counts[bucket] || 0) + 1;
+  }
+  res.json({ counts });
+}
+
+function handleToggleDeltaLike(req: Request, res: Response): void {
+  const token = extractBearerToken(req);
+  if (!token) {
+    res.status(401).json({ error: 'Verified Delta session required to like content.' });
+    return;
+  }
+  const session = verifyDeltaSession(token);
+  if (!session) {
+    res.status(401).json({ error: 'Invalid or expired Delta session. Please sign in again.' });
+    return;
+  }
+  const body = (req.body || {}) as { contentType?: unknown; contentId?: unknown };
+  const contentType = String(body.contentType || '').trim() as DeltaLikeContentType;
+  const contentId = String(body.contentId || '').trim();
+
+  if (!VALID_LIKE_CONTENT_TYPES.has(contentType) || !isSafeInteractionId(contentId)) {
+    res.status(400).json({ error: 'Valid contentType and contentId are required.' });
+    return;
+  }
+
+  const userId = `delta_${session.did}`;
+  const likeKey = `${userId}_${contentType}_${contentId}`;
+  let liked: boolean;
+
+  if (deltaLikesByKey.has(likeKey)) {
+    deltaLikesByKey.delete(likeKey);
+    liked = false;
+  } else {
+    deltaLikesByKey.set(likeKey, {
+      key: likeKey,
+      userId,
+      did: session.did,
+      contentType,
+      contentId,
+      createdAtIso: new Date().toISOString(),
+    });
+    liked = true;
+  }
+
+  if (contentType === 'comment') {
+    const targetComment = deltaCommentsById.get(contentId);
+    if (targetComment) {
+      let count = 0;
+      for (const lk of deltaLikesByKey.values()) {
+        if (lk.contentType === 'comment' && lk.contentId === contentId) count += 1;
+      }
+      targetComment.likesCount = count;
+      deltaCommentsById.set(contentId, targetComment);
+    }
+  }
+
+  saveDeltaInteractionsToDisk();
+
+  let totalDeltaLikes = 0;
+  for (const lk of deltaLikesByKey.values()) {
+    if (lk.contentType === contentType && lk.contentId === contentId) {
+      totalDeltaLikes += 1;
+    }
+  }
+
+  res.json({ liked, likeKey, totalDeltaLikes });
 }
 
 async function handleAdminDeltaUsers(req: Request, res: Response): Promise<void> {
@@ -1511,7 +2143,7 @@ async function startServer(): Promise<void> {
       res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
     }
 
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, PUT, DELETE, OPTIONS');
     res.setHeader('Access-Control-Max-Age', '86400');
     if (req.method === 'OPTIONS') {
       res.status(204).end();
@@ -1532,8 +2164,44 @@ async function startServer(): Promise<void> {
     handleDeltaSession(req, res);
   });
 
+  app.post('/api/delta/profile', (req, res) => {
+    handleDeltaProfileUpdate(req, res);
+  });
+
+  app.get('/api/delta/comments', (req, res) => {
+    void handleGetDeltaComments(req, res);
+  });
+
+  app.post('/api/delta/comments', (req, res) => {
+    handleCreateDeltaComment(req, res);
+  });
+
+  app.patch('/api/delta/comments/:id', (req, res) => {
+    void handlePatchDeltaComment(req, res);
+  });
+
+  app.delete('/api/delta/comments/:id', (req, res) => {
+    void handleDeleteDeltaComment(req, res);
+  });
+
+  app.get('/api/delta/likes', (req, res) => {
+    handleGetDeltaLikes(req, res);
+  });
+
+  app.get('/api/delta/likes/counts', (req, res) => {
+    handleGetDeltaLikeCounts(req, res);
+  });
+
+  app.post('/api/delta/likes/toggle', (req, res) => {
+    handleToggleDeltaLike(req, res);
+  });
+
   app.get('/api/admin/delta-users', (req, res) => {
     void handleAdminDeltaUsers(req, res);
+  });
+
+  app.get('/api/admin/delta-comments', (req, res) => {
+    void handleAdminGetAllDeltaComments(req, res);
   });
 
   app.post('/api/translate-article', (req, res) => {

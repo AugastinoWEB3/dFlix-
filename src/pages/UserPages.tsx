@@ -34,7 +34,7 @@ import {
 import { resolveNotificationPreferences, useAuth } from '../context/AuthContext';
 import { useTheme } from '../context/ThemeContext';
 import { useI18n } from '../i18n/i18nContext';
-import { safeUrl } from '../lib/sanitize';
+import { safeAvatarUrl } from '../lib/sanitize';
 import type {
   AppRoute,
   MyListItem,
@@ -875,6 +875,7 @@ export const SettingsPage: React.FC<{
     canAccessAdminStudio,
     isDeltaEnv,
     deltaUser,
+    cloudBridgeMode,
     logout,
     updateProfilePreferences,
   } = useAuth();
@@ -993,9 +994,9 @@ export const SettingsPage: React.FC<{
             isDeltaEnv && deltaUser && !user ? (
               <div className="space-y-5 rounded-xl border border-[#DDE4E0] dark:border-[#2A2A2A] bg-[#FFFFFF] dark:bg-[#181818] p-6">
                 <div className="flex items-center gap-4 pb-5 border-b border-[#DDE4E0] dark:border-[#2A2A2A]/70">
-                  {safeUrl(deltaUser.avatar) ? (
+                  {safeAvatarUrl(deltaUser.avatar) ? (
                     <img
-                      src={safeUrl(deltaUser.avatar)}
+                      src={safeAvatarUrl(deltaUser.avatar)}
                       alt={deltaUser.username}
                       referrerPolicy="no-referrer"
                       className="w-16 h-16 rounded-full object-cover border-2 border-[#FF7A00] shrink-0"
@@ -1032,6 +1033,18 @@ export const SettingsPage: React.FC<{
                   <div className="p-3.5 rounded-lg border border-[#DDE4E0] dark:border-[#2A2A2A] bg-[#F4F6F5] dark:bg-[#111111]">
                     <p className="text-[#3A5448] dark:text-[#B3B3B3] font-medium">Country</p>
                     <p className="mt-1 font-semibold text-sm">{deltaUser.cCode || '—'}</p>
+                  </div>
+                  {deltaUser.balance && (
+                    <div className="p-3.5 rounded-lg border border-[#DDE4E0] dark:border-[#2A2A2A] bg-[#F4F6F5] dark:bg-[#111111]">
+                      <p className="text-[#3A5448] dark:text-[#B3B3B3] font-medium">Delta Balance</p>
+                      <p className="mt-1 font-mono text-sm">{deltaUser.balance}</p>
+                    </div>
+                  )}
+                  <div className="p-3.5 rounded-lg border border-[#DDE4E0] dark:border-[#2A2A2A] bg-[#F4F6F5] dark:bg-[#111111]">
+                    <p className="text-[#3A5448] dark:text-[#B3B3B3] font-medium">Interactions Session</p>
+                    <p className="mt-1 font-semibold text-sm">
+                      {cloudBridgeMode === 'firebase_custom_token' ? 'Firestore Verified' : 'Delta Cloud Active'}
+                    </p>
                   </div>
                   {deltaUser.roles && deltaUser.roles.length > 0 && (
                     <div className="p-3.5 rounded-lg border border-[#DDE4E0] dark:border-[#2A2A2A] bg-[#F4F6F5] dark:bg-[#111111] sm:col-span-2">

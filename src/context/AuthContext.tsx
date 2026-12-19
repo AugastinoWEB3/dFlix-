@@ -1,5 +1,5 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
-import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebase/auth';
+import { onAuthStateChanged, signInWithCustomToken, signInWithPopup, signOut, type User } from 'firebase/auth';
 import { doc, getDoc, serverTimestamp, setDoc, updateDoc } from 'firebase/firestore';
 import {
   auth,
@@ -9,17 +9,21 @@ import {
   handleFirestoreError,
   OperationType,
 } from '../lib/firebase';
-import { clampString, safeUrl } from '../lib/sanitize';
+import { clampString, safeAvatarUrl, safeUrl } from '../lib/sanitize';
 import { ensureAnalyticsSession } from '../services/firestoreService';
 import {
+  fetchDeltaAccountInfo,
+  fetchDeltaProfileByDid,
   isDeltaEnvironment,
   requestDeltaIdentToken,
+  syncDeltaProfileWithBackend,
   verifyDeltaTokenWithBackend,
 } from '../services/deltaAuthService';
 import {
   DELTA_SUPER_ADMIN_DID,
   type AdminRole,
   type DeltaAuthState,
+  type DeltaCloudBridgeMode,
   type DeltaVerifiedUser,
   type NotificationCategoryPreferences,
   type ThemeMode,
@@ -77,11 +81,17 @@ interface AuthContextValue {
   deltaAuthState: DeltaAuthState;
   deltaAuthError: string | null;
   deltaAuthAttempted: boolean;
+  deltaSessionToken: string | null;
+  cloudBridgeMode: DeltaCloudBridgeMode;
+  isCloudSessionReady: boolean;
   isDeltaSuperAdmin: boolean;
   canAccessAdminStudio: boolean;
   effectiveDisplayName: string;
+  effectiveAvatarUrl: string;
   effectiveUserId: string | null;
+  effectiveLikeOwnerId: string | null;
   startDeltaAuth: () => Promise<void>;
+  getDeltaSessionToken: () => string | null;
   getAdminBearerToken: () => Promise<string | null>;
   signInWithGoogle: () => Promise<void>;
   logout: () => Promise<void>;
@@ -107,6 +117,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [deltaAuthState, setDeltaAuthState] = useState<DeltaAuthState>('idle');
   const [deltaAuthError, setDeltaAuthError] = useState<string | null>(null);
   const [deltaAuthAttempted, setDeltaAuthAttempted] = useState(false);
+  const [deltaSessionToken, setDeltaSessionToken] = useState<string | null>(null);
+  const [cloudBridgeMode, setCloudBridgeMode] = useState<DeltaCloudBridgeMode>('none');
   const deltaSessionTokenRef = useRef<string | null>(null);
   const deltaAuthInFlightRef = useRef(false);
   const deltaUserRef = useRef<DeltaVerifiedUser | null>(null);
@@ -270,11 +282,20 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setDeltaAuthState('authenticating');
     setDeltaAuthError(null);
     deltaSessionTokenRef.current = null;
+    setDeltaSessionToken(null);
+    setCloudBridgeMode('none');
 
     try {
       const attemptAuth = async (): Promise<
         | { outcome: 'cancelled' }
-        | { outcome: 'verified'; sessionToken: string; user: DeltaVerifiedUser }
+        | {
+            outcome: 'verified';
+            sessionToken: string;
+            cloudBridgeMode: DeltaCloudBridgeMode;
+            firebaseCustomToken?: string;
+            user: DeltaVerifiedUser;
+            dAppIdentToken: { did: string; token: string };
+          }
         | { outcome: 'unverified'; message: string }
         | { outcome: 'failed'; message: string; errorCode?: string }
       > => {
@@ -287,7 +308,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           return {
             outcome: 'verified',
             sessionToken: verification.sessionToken,
+            cloudBridgeMode: verification.cloudBridgeMode,
+            firebaseCustomToken: verification.firebaseCustomToken,
             user: verification.user,
+            dAppIdentToken: tokenResult.dAppIdentToken,
           };
         }
         if (verification.status === 'unverified') {
@@ -309,30 +333,106 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       }
 
       if (result.outcome === 'verified') {
+        const prevDid = deltaUserRef.current?.did;
+        if (prevDid && prevDid !== result.user.did && auth.currentUser) {
+          // Switching Delta accounts: clear previous Firebase session cleanly
+          await signOut(auth).catch(() => undefined);
+          setProfile(null);
+          setAdminRole(null);
+        }
+
+        // Persist session strictly in memory
         deltaSessionTokenRef.current = result.sessionToken;
-        setDeltaUser(result.user);
+        setDeltaSessionToken(result.sessionToken);
+        setCloudBridgeMode(result.cloudBridgeMode);
+
+        // Immediately expose the server-verified user identity
+        let enrichedUser: DeltaVerifiedUser = {
+          ...result.user,
+          avatar: safeAvatarUrl(result.user.avatar),
+        };
+        setDeltaUser(enrichedUser);
         setDeltaAuthState('authenticated');
         setDeltaAuthError(null);
+
+        // Enrich profile with official Delta SDK methods:
+        // 1) window.delta.getDAppAcctInfo() -> balance, uid
+        // 2) window.delta.listAvatarNickname([verifiedDID]) -> real nickname, avatar
+        // Failures never drop or replace the verified identity.
+        const [acctInfo, profileInfo] = await Promise.all([
+          fetchDeltaAccountInfo(result.dAppIdentToken),
+          fetchDeltaProfileByDid(result.user.did),
+        ]);
+
+        const nextNickname = profileInfo?.nickname || enrichedUser.username;
+        const nextAvatar = safeAvatarUrl(profileInfo?.avatar || enrichedUser.avatar);
+        const nextBalance = acctInfo?.balance ?? enrichedUser.balance;
+        const nextUid = enrichedUser.uid || acctInfo?.uid || '';
+
+        const profileChanged =
+          nextNickname !== enrichedUser.username ||
+          nextAvatar !== enrichedUser.avatar ||
+          nextBalance !== enrichedUser.balance ||
+          nextUid !== enrichedUser.uid;
+
+        if (profileChanged) {
+          enrichedUser = {
+            ...enrichedUser,
+            uid: nextUid,
+            username: nextNickname,
+            avatar: nextAvatar,
+            ...(nextBalance !== undefined ? { balance: nextBalance } : {}),
+          };
+          setDeltaUser(enrichedUser);
+          void syncDeltaProfileWithBackend(result.sessionToken, {
+            nickname: nextNickname,
+            avatar: nextAvatar,
+            ...(nextBalance !== undefined ? { balance: nextBalance } : {}),
+          });
+        }
+
+        // Complete official Firebase Custom Auth bridge automatically if the backend
+        // minted a signed Firebase Custom Token (FIREBASE_SERVICE_ACCOUNT_JSON configured).
+        if (result.firebaseCustomToken) {
+          try {
+            await signInWithCustomToken(auth, result.firebaseCustomToken);
+          } catch {
+            // Keep verified Render session bridge active if client Firebase custom token sign-in fails
+            setCloudBridgeMode('render_session_bridge');
+          }
+        }
       } else if (result.outcome === 'cancelled') {
         setDeltaUser(null);
+        setDeltaSessionToken(null);
+        setCloudBridgeMode('none');
         setDeltaAuthState('cancelled');
         setDeltaAuthError('Delta sign-in was cancelled or returned no identity token. Tap Retry to sign in.');
       } else if (result.outcome === 'unverified') {
         setDeltaUser(null);
+        setDeltaSessionToken(null);
+        setCloudBridgeMode('none');
         setDeltaAuthState('unverified');
         setDeltaAuthError(result.message);
       } else {
         setDeltaUser(null);
+        setDeltaSessionToken(null);
+        setCloudBridgeMode('none');
         setDeltaAuthState('error');
         setDeltaAuthError(result.message);
       }
     } catch {
       setDeltaUser(null);
+      setDeltaSessionToken(null);
+      setCloudBridgeMode('none');
       setDeltaAuthState('error');
       setDeltaAuthError('Unable to complete Delta sign-in right now. Please try again.');
     } finally {
       deltaAuthInFlightRef.current = false;
     }
+  }, []);
+
+  const getDeltaSessionToken = useCallback((): string | null => {
+    return deltaSessionTokenRef.current;
   }, []);
 
   const getAdminBearerToken = useCallback(async (): Promise<string | null> => {
@@ -374,6 +474,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const logout = useCallback(async () => {
     deltaSessionTokenRef.current = null;
+    setDeltaSessionToken(null);
+    setCloudBridgeMode('none');
     setDeltaUser(null);
     setDeltaAuthState('idle');
     setDeltaAuthError(null);
@@ -474,9 +576,16 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const effectiveDisplayName = isDeltaEnv
     ? deltaUser?.username || profile?.displayName || user?.displayName || 'Delta Member'
     : profile?.displayName || user?.displayName || 'Member';
+  const effectiveAvatarUrl = isDeltaEnv && deltaUser
+    ? safeAvatarUrl(deltaUser.avatar || profile?.photoURL || user?.photoURL || '')
+    : safeAvatarUrl(profile?.photoURL || user?.photoURL || '');
   const effectiveUserId = isDeltaEnv
     ? deltaUser?.did || user?.uid || null
     : user?.uid || null;
+  const effectiveLikeOwnerId = user?.uid || (isDeltaEnv && deltaUser?.did ? `delta_${deltaUser.did}` : null);
+  const isCloudSessionReady = Boolean(
+    user || (isDeltaEnv && deltaUser?.verified && deltaSessionToken)
+  );
 
   const value = useMemo<AuthContextValue>(
     () => ({
@@ -494,11 +603,17 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       deltaAuthState,
       deltaAuthError,
       deltaAuthAttempted,
+      deltaSessionToken,
+      cloudBridgeMode,
+      isCloudSessionReady,
       isDeltaSuperAdmin,
       canAccessAdminStudio: effectiveIsAnalyticsAdmin,
       effectiveDisplayName,
+      effectiveAvatarUrl,
       effectiveUserId,
+      effectiveLikeOwnerId,
       startDeltaAuth,
+      getDeltaSessionToken,
       getAdminBearerToken,
       signInWithGoogle,
       logout,
@@ -508,17 +623,23 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     [
       authError,
       authReady,
+      cloudBridgeMode,
       deltaAuthAttempted,
       deltaAuthError,
       deltaAuthState,
+      deltaSessionToken,
       deltaUser,
       effectiveAdminRole,
+      effectiveAvatarUrl,
       effectiveDisplayName,
       effectiveIsAnalyticsAdmin,
       effectiveIsContentAdmin,
       effectiveIsSuperAdmin,
+      effectiveLikeOwnerId,
       effectiveUserId,
       getAdminBearerToken,
+      getDeltaSessionToken,
+      isCloudSessionReady,
       isDeltaEnv,
       isDeltaSuperAdmin,
       isSigningIn,

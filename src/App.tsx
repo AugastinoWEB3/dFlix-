@@ -46,6 +46,10 @@ import {
   waitForPendingViewsReset,
 } from './services/firestoreService';
 import { seedStarterCatalog } from './services/seedService';
+import {
+  fetchDeltaCloudLikeCounts,
+  fetchDeltaCloudLikedKeys,
+} from './services/deltaAuthService';
 import { initialConnectionPromise, testConnection } from './lib/firebase';
 import { isValidFirestoreId } from './lib/sanitize';
 import type {
@@ -182,6 +186,8 @@ const AppShell: React.FC = () => {
     deltaAuthState,
     deltaAuthError,
     deltaAuthAttempted,
+    deltaSessionToken,
+    effectiveLikeOwnerId,
     startDeltaAuth,
   } = useAuth();
   const { t } = useI18n();
@@ -211,6 +217,7 @@ const AppShell: React.FC = () => {
   const [myList, setMyList] = useState<MyListItem[]>([]);
   const [watchHistory, setWatchHistory] = useState<WatchHistoryItem[]>([]);
   const [likedIds, setLikedIds] = useState<Set<string>>(new Set());
+  const [deltaLikeCounts, setDeltaLikeCounts] = useState<Record<string, number>>({});
   const [readNotificationIds, setReadNotificationIds] = useState<Set<string>>(new Set());
   const [deletedNotificationIds, setDeletedNotificationIds] = useState<Set<string>>(new Set());
 
@@ -328,6 +335,11 @@ const AppShell: React.FC = () => {
       void fetchVipPlans(false)
         .then((vp) => {
           if (!cancelled) setVipPlans(vp);
+        })
+        .catch(() => undefined);
+      void fetchDeltaCloudLikeCounts()
+        .then((counts) => {
+          if (!cancelled) setDeltaLikeCounts(counts);
         })
         .catch(() => undefined);
 
@@ -486,6 +498,9 @@ const AppShell: React.FC = () => {
       setGenres(gn);
       setNotifications(nt);
       setVipPlans(vp);
+      void fetchDeltaCloudLikeCounts()
+        .then((counts) => setDeltaLikeCounts(counts))
+        .catch(() => undefined);
     } finally {
       setCatalogLoading(false);
     }
@@ -585,12 +600,25 @@ const AppShell: React.FC = () => {
     if (!user) {
       setMyList([]);
       setWatchHistory([]);
-      setLikedIds(new Set());
       setReadNotificationIds(new Set());
       setDeletedNotificationIds(new Set());
-      return;
+      if (!deltaSessionToken) {
+        setLikedIds(new Set());
+        return;
+      }
+      let active = true;
+      setLikedIds(new Set());
+      void fetchDeltaCloudLikedKeys(deltaSessionToken)
+        .then((lk) => {
+          if (active) setLikedIds(lk);
+        })
+        .catch(() => undefined);
+      return () => {
+        active = false;
+      };
     }
     let active = true;
+    setLikedIds(new Set());
     Promise.all([
       fetchMyList(user.uid).catch(() => []),
       fetchWatchHistory(user.uid).catch(() => []),
@@ -618,7 +646,7 @@ const AppShell: React.FC = () => {
       unsubMyList();
       unsubDeletions();
     };
-  }, [user]);
+  }, [user, deltaSessionToken, effectiveLikeOwnerId]);
 
   // Track real page views on route transitions for signed-in verified users
   const isFirstRouteRef = useRef(true);
@@ -684,6 +712,13 @@ const AppShell: React.FC = () => {
       else next.delete(likeKey);
       return next;
     });
+  }, []);
+
+  const handleDeltaLikeCountChanged = useCallback((countKey: string, totalDeltaLikes: number) => {
+    setDeltaLikeCounts((prev) => ({
+      ...prev,
+      [countKey]: Math.max(0, totalDeltaLikes),
+    }));
   }, []);
 
   const handleContentViewed = useCallback(
@@ -970,7 +1005,9 @@ const AppShell: React.FC = () => {
             myList={myList}
             watchHistory={watchHistory}
             likedIds={likedIds}
+            deltaLikeCounts={deltaLikeCounts}
             onLikeChanged={handleLikeChanged}
+            onDeltaLikeCountChanged={handleDeltaLikeCountChanged}
             onToggleList={(item) => void handleToggleList(item)}
             onRefreshHistory={() => void refreshHistory()}
             onNavigate={navigate}
@@ -1002,7 +1039,9 @@ const AppShell: React.FC = () => {
             myList={myList}
             watchHistory={watchHistory}
             likedIds={likedIds}
+            deltaLikeCounts={deltaLikeCounts}
             onLikeChanged={handleLikeChanged}
+            onDeltaLikeCountChanged={handleDeltaLikeCountChanged}
             onToggleList={(item) => void handleToggleList(item)}
             onRefreshHistory={() => void refreshHistory()}
             onNavigate={navigate}
@@ -1030,7 +1069,9 @@ const AppShell: React.FC = () => {
             myList={myList}
             watchHistory={watchHistory}
             likedIds={likedIds}
+            deltaLikeCounts={deltaLikeCounts}
             onLikeChanged={handleLikeChanged}
+            onDeltaLikeCountChanged={handleDeltaLikeCountChanged}
             onToggleList={(item) => void handleToggleList(item)}
             onRefreshHistory={() => void refreshHistory()}
             onNavigate={navigate}
@@ -1055,7 +1096,9 @@ const AppShell: React.FC = () => {
             viewsResetEpoch={viewsResetEpoch}
             allArticles={news}
             likedIds={likedIds}
+            deltaLikeCounts={deltaLikeCounts}
             onLikeChanged={handleLikeChanged}
+            onDeltaLikeCountChanged={handleDeltaLikeCountChanged}
             onNavigate={navigate}
             onRequireAuth={() => setAuthModalOpen(true)}
             onNotify={notify}

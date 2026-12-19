@@ -32,6 +32,7 @@ import {
   generateDocId,
   getTodayKeys,
   parseDurationToSeconds,
+  safeAvatarUrl,
   safeUrl,
   sanitizeHtml,
   toSlug,
@@ -1265,7 +1266,7 @@ export async function toggleLike(
 // COMMENTS & REPLIES + ADMIN MODERATION
 // -----------------------------------------------------------------------------
 export async function fetchComments(
-  contentType: 'movie' | 'series' | 'video' | 'news',
+  contentType: 'movie' | 'series' | 'episode' | 'video' | 'news',
   contentId: string,
   includeHidden = false
 ): Promise<CommentItem[]> {
@@ -1297,12 +1298,14 @@ export async function fetchAllCommentsForAdmin(): Promise<CommentItem[]> {
 }
 
 export async function createComment(input: {
-  contentType: 'movie' | 'series' | 'video' | 'news';
+  contentType: 'movie' | 'series' | 'episode' | 'video' | 'news';
   contentId: string;
   parentId?: string;
   body: string;
   authorName: string;
   authorPhotoUrl: string;
+  authorDid?: string;
+  authorUid?: string;
 }): Promise<string> {
   const uid = requireUid();
   const id = generateDocId('cmt');
@@ -1314,7 +1317,9 @@ export async function createComment(input: {
       parentId: clampString(input.parentId || '', 128),
       userId: uid,
       authorName: clampString(input.authorName || 'dFlix+ Member', 100),
-      authorPhotoUrl: safeUrl(input.authorPhotoUrl),
+      authorPhotoUrl: safeAvatarUrl(input.authorPhotoUrl),
+      ...(input.authorDid ? { authorDid: clampString(input.authorDid, 128) } : {}),
+      ...(input.authorUid ? { authorUid: clampString(input.authorUid, 64) } : {}),
       body: clampString(input.body, 2000),
       likesCount: 0,
       status: 'visible',
