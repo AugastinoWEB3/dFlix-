@@ -1,13 +1,26 @@
 import type {
   DeltaAuthRecord,
   DeltaAuthTokenResult,
+  DeltaIdentityToken,
   DeltaVerifiedUser,
 } from '../types';
 
 declare global {
   interface Window {
     delta?: {
-      authByIdentToken?: () => Promise<DeltaAuthTokenResult | null | undefined>;
+      readonly AppId?: number;
+      authByIdentToken?: () => Promise<
+        | {
+            accCanisterId?: unknown;
+            dAppIdentToken?: unknown;
+            expiration?: unknown;
+          }
+        | null
+        | undefined
+      >;
+      getDAppAcctInfo?: (dAppIdentToken: DeltaIdentityToken) => Promise<unknown>;
+      languageCode?: string | (() => Promise<string>);
+      toast?: (content: string) => void;
     };
   }
 }
@@ -56,8 +69,33 @@ export function isDeltaEnvironment(): boolean {
 }
 
 /**
+ * Reads the official Mini App numeric ID injected by the Delta WebView host (`window.delta.AppId`).
+ */
+export function getDeltaHostAppId(): number | undefined {
+  if (typeof window === 'undefined' || !window.delta) return undefined;
+  const raw = window.delta.AppId;
+  if (typeof raw === 'number' && Number.isInteger(raw) && raw > 0) {
+    return raw;
+  }
+  return undefined;
+}
+
+/**
+ * Parses the official Delta `IdentityToken` record `{ did, token }`.
+ * Accepts strictly the documented object structure without inventing fields.
+ */
+function parseIdentityToken(raw: unknown): DeltaIdentityToken | null {
+  if (raw == null || typeof raw !== 'object') return null;
+  const record = raw as Record<string, unknown>;
+  const did = typeof record.did === 'string' ? record.did.trim() : '';
+  const token = typeof record.token === 'string' ? record.token.trim() : '';
+  if (!did || !token) return null;
+  return { did, token };
+}
+
+/**
  * Invokes the official Delta Authentication SDK (`window.delta.authByIdentToken()`).
- * Returns null if cancelled, unavailable, or missing required token fields.
+ * Returns `{ accCanisterId, dAppIdentToken: { did, token }, expiration?, appId? }` or `null`.
  * Never logs or persists raw authentication tokens in the UI or localStorage.
  */
 export async function requestDeltaIdentToken(): Promise<DeltaAuthTokenResult | null> {
@@ -71,15 +109,25 @@ export async function requestDeltaIdentToken(): Promise<DeltaAuthTokenResult | n
   }
 
   const accCanisterId = typeof res.accCanisterId === 'string' ? res.accCanisterId.trim() : '';
-  const dAppIdentToken = typeof res.dAppIdentToken === 'string' ? res.dAppIdentToken.trim() : '';
-
+  const dAppIdentToken = parseIdentityToken(res.dAppIdentToken);
   if (!accCanisterId || !dAppIdentToken) {
     return null;
   }
 
+  const expiration =
+    typeof res.expiration === 'string' || typeof res.expiration === 'number'
+      ? res.expiration
+      : typeof res.expiration === 'bigint'
+        ? res.expiration.toString()
+        : undefined;
+
+  const appId = getDeltaHostAppId();
+
   return {
     accCanisterId,
     dAppIdentToken,
+    ...(expiration !== undefined ? { expiration } : {}),
+    ...(appId !== undefined ? { appId } : {}),
   };
 }
 
@@ -99,7 +147,9 @@ export type VerifyDeltaTokenResult =
     };
 
 /**
- * Sends the Delta identity token to the trusted backend for server-side verification.
+ * Sends the official Delta AppIdentityToken payload (`accCanisterId`, `dAppIdentToken`, `appId`)
+ * to the dFlix+ backend, which verifies it directly on-chain against Delta's Main Canister
+ * (`matchAccountCanister`) and Account Canister (`getDAppAcctInfo`).
  * Authorization and Super Admin role are strictly determined by the backend response.
  */
 export async function verifyDeltaTokenWithBackend(
@@ -115,13 +165,19 @@ export async function verifyDeltaTokenWithBackend(
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         accCanisterId: tokenResult.accCanisterId,
-        dAppIdentToken: tokenResult.dAppIdentToken,
+        dAppIdentToken: {
+          did: tokenResult.dAppIdentToken.did,
+          token: tokenResult.dAppIdentToken.token,
+        },
+        ...(tokenResult.expiration !== undefined ? { expiration: tokenResult.expiration } : {}),
+        ...(tokenResult.appId !== undefined ? { appId: tokenResult.appId } : {}),
       }),
     });
   } catch {
     return {
       status: 'failed',
-      message: 'Unable to reach the dFlix+ authentication verification server. Please check your connection and retry.',
+      message:
+        'Unable to reach the dFlix+ authentication verification server. Please check your connection and retry.',
     };
   }
 
@@ -141,12 +197,16 @@ export async function verifyDeltaTokenWithBackend(
     };
   }
 
-  if (response.status === 503 || payload.verificationStatus === 'pending_verification_endpoint') {
+  if (
+    response.status === 503 ||
+    payload.verificationStatus === 'missing_app_id' ||
+    payload.verificationStatus === 'pending_configuration'
+  ) {
     return {
       status: 'unverified',
       message:
         payload.error ||
-        'Delta server-side token verification is not yet configured on the backend. Sign-in cannot be verified until the official Delta verification endpoint is set.',
+        'Delta on-chain identity verification requires the registered dFlix+ App ID (DELTA_APP_ID) to be configured.',
     };
   }
 
@@ -162,6 +222,27 @@ export async function verifyDeltaTokenWithBackend(
     sessionToken: payload.sessionToken,
     user: payload.user,
   };
+}
+
+/**
+ * Checks whether an existing in-memory Delta session token is still valid on the server.
+ */
+export async function checkDeltaSession(sessionToken: string): Promise<DeltaVerifiedUser | null> {
+  if (!sessionToken) return null;
+  const apiBase = resolveBackendApiBaseUrl();
+  try {
+    const response = await fetch(`${apiBase}/api/delta/session`, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${sessionToken}`,
+      },
+    });
+    if (!response.ok) return null;
+    const payload = (await response.json()) as { verified?: boolean; user?: DeltaVerifiedUser };
+    return payload.verified && payload.user?.did ? payload.user : null;
+  } catch {
+    return null;
+  }
 }
 
 /**

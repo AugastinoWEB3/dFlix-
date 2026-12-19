@@ -109,24 +109,29 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [deltaAuthAttempted, setDeltaAuthAttempted] = useState(false);
   const deltaSessionTokenRef = useRef<string | null>(null);
   const deltaAuthInFlightRef = useRef(false);
+  const deltaUserRef = useRef<DeltaVerifiedUser | null>(null);
+  deltaUserRef.current = deltaUser;
 
   const { theme, setTheme } = useTheme();
   const { language, setLanguage } = useI18n();
 
   useEffect(() => {
     if (isDeltaEnv) return;
-    const detected = isDeltaEnvironment();
-    if (detected) {
-      setIsDeltaEnv(true);
-      return;
-    }
-    // Re-check briefly in case the Delta WebView injects window.delta right after initial script parse
-    const timer = window.setTimeout(() => {
+    const checkAndEnable = () => {
       if (isDeltaEnvironment()) {
         setIsDeltaEnv(true);
       }
-    }, 250);
-    return () => window.clearTimeout(timer);
+    };
+    checkAndEnable();
+    // Official Delta WebView plugin dispatches CustomEvent('deltaReady') after injecting window.delta
+    const onDeltaReady = () => checkAndEnable();
+    window.addEventListener('deltaReady', onDeltaReady);
+    // Fallback re-check in case window.delta is injected before listener attaches or without firing the event
+    const timer = window.setTimeout(checkAndEnable, 600);
+    return () => {
+      window.removeEventListener('deltaReady', onDeltaReady);
+      window.clearTimeout(timer);
+    };
   }, [isDeltaEnv]);
 
   const resolveAdminRole = useCallback(async (fbUser: User): Promise<AdminRole | null> => {
@@ -252,6 +257,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const startDeltaAuth = useCallback(async () => {
     if (deltaAuthInFlightRef.current) return;
+    if (deltaSessionTokenRef.current && deltaUserRef.current?.verified) {
+      return;
+    }
     if (!isDeltaEnvironment()) {
       setIsDeltaEnv(false);
       return;

@@ -3,12 +3,19 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import express, { type Request, type Response } from 'express';
+import { Actor, HttpAgent } from '@dfinity/agent';
+import type { IDL } from '@dfinity/candid';
+import { Principal } from '@dfinity/principal';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import { SUPPORTED_LANGUAGES, type SupportedLanguage } from './src/i18n/languages.ts';
 
 const PORT = Number(process.env.PORT) || 3000;
 const IS_PROD = process.env.NODE_ENV === 'production';
 
+// Official Delta Network constants verified from https://github.com/delta-kim/api-docs
+// and live Internet Computer canister metadata.
+const DELTA_MAIN_CANISTER_ID = 'ojpsk-siaaa-aaaam-adtea-cai';
+const DEFAULT_DELTA_ICP_HOST = 'https://icp0.io';
 const DELTA_SUPER_ADMIN_DID = 'D2YU0FEB5P3R5';
 const DELTA_SUPER_ADMIN_USERNAME = 'Augastino';
 const FIREBASE_PROJECT_ID = 'empyrean-patrol-bvxch';
@@ -21,10 +28,51 @@ function getDeltaSessionSecret(): string {
   return configured.length >= 16 ? configured : EPHEMERAL_SESSION_SECRET;
 }
 
+function getDeltaIcpHost(): string {
+  const configured = (process.env.DELTA_ICP_HOST || '').trim();
+  if (!configured) return DEFAULT_DELTA_ICP_HOST;
+  const safe = isSafeHttpsUrl(configured);
+  return safe ? safe.origin : DEFAULT_DELTA_ICP_HOST;
+}
+
+function getConfiguredDeltaAppId(): number | null {
+  const raw = (process.env.DELTA_APP_ID || '').trim();
+  if (!raw) return null;
+  if (!/^\d+$/.test(raw)) return null;
+  const parsed = Number(raw);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
+}
+
+interface DeltaIdentityToken {
+  did: string;
+  token: string;
+}
+
+interface DeltaRoleVariant {
+  ambassador?: null;
+  core?: null;
+  developer?: null;
+  miner?: null;
+  verifier?: null;
+}
+
+interface DeltaOnChainAcctInfo {
+  avatar: string;
+  cCode: string;
+  nickname: string;
+  roles: Array<[DeltaRoleVariant, bigint]>;
+  uid: bigint;
+}
+
 interface DeltaAuthRecord {
   did: string;
+  uid: string;
   username: string;
+  avatar: string;
+  cCode: string;
+  roles: string[];
   accCanisterId: string;
+  appId: number;
   authStatus: 'verified';
   authSource: 'delta_miniapp';
   isSuperAdmin: boolean;
@@ -35,11 +83,118 @@ interface DeltaAuthRecord {
 
 interface DeltaSessionPayload {
   did: string;
+  uid: string;
   username: string;
   accCanisterId: string;
+  appId: number;
   isSuperAdmin: boolean;
   iat: number;
   exp: number;
+}
+
+// Official Candid IDL for Delta Main Canister (ojpsk-siaaa-aaaam-adtea-cai)
+// Verifies that a supplied accCanisterId is the authoritative Delta Account Canister for a DID.
+const deltaMainIdlFactory: IDL.InterfaceFactory = ({ IDL: idl }) =>
+  idl.Service({
+    matchAccountCanister: idl.Func([idl.Text], [idl.Opt(idl.Text)], ['query']),
+    isAccountPrincipal: idl.Func([idl.Principal], [idl.Bool], ['query']),
+  });
+
+// Official Candid IDL for Delta Account Canister (e.g. mpxah-3yaaa-aaaam-adtja-cai)
+// Verified directly from on-chain candid:service metadata & https://github.com/delta-kim/api-docs
+const deltaAccountIdlFactory: IDL.InterfaceFactory = ({ IDL: idl }) => {
+  const DID = idl.Text;
+  const Token = idl.Text;
+  const IdentityToken = idl.Record({ did: DID, token: Token });
+  const AppId = idl.Nat;
+  const Uid = idl.Nat;
+  const CountryCode = idl.Text;
+  const Nickname = idl.Text;
+  const Timestamp = idl.Nat;
+  const Role = idl.Variant({
+    ambassador: idl.Null,
+    core: idl.Null,
+    developer: idl.Null,
+    miner: idl.Null,
+    verifier: idl.Null,
+  });
+  const DAppAcctInfo = idl.Record({
+    avatar: idl.Text,
+    cCode: CountryCode,
+    nickname: Nickname,
+    roles: idl.Vec(idl.Tuple(Role, Timestamp)),
+    uid: Uid,
+  });
+  return idl.Service({
+    getDAppAcctInfo: idl.Func([IdentityToken, AppId], [DAppAcctInfo], ['query']),
+  });
+};
+
+let cachedIcpAgent: { host: string; agent: HttpAgent } | null = null;
+function getDeltaIcpAgent(): HttpAgent {
+  const host = getDeltaIcpHost();
+  if (!cachedIcpAgent || cachedIcpAgent.host !== host) {
+    cachedIcpAgent = {
+      host,
+      agent: HttpAgent.createSync({ host }),
+    };
+  }
+  return cachedIcpAgent.agent;
+}
+
+/**
+ * Official Delta `buildAcctClient` pattern adapted from Motoko to TypeScript/@dfinity/agent:
+ * builds an Actor client bound to the verified Delta Account Canister.
+ */
+function buildAcctClient(accCanisterId: string, identityToken: DeltaIdentityToken) {
+  const agent = getDeltaIcpAgent();
+  const account = Actor.createActor<{
+    getDAppAcctInfo: (identityToken: DeltaIdentityToken, appId: bigint) => Promise<DeltaOnChainAcctInfo>;
+  }>(deltaAccountIdlFactory, {
+    agent,
+    canisterId: accCanisterId,
+  });
+  return { account, identityToken };
+}
+
+async function resolveAuthoritativeAccountCanister(did: string): Promise<string | null> {
+  const agent = getDeltaIcpAgent();
+  const mainActor = Actor.createActor<{
+    matchAccountCanister: (did: string) => Promise<[] | [string]>;
+  }>(deltaMainIdlFactory, {
+    agent,
+    canisterId: DELTA_MAIN_CANISTER_ID,
+  });
+  const result = await mainActor.matchAccountCanister(did);
+  if (Array.isArray(result) && result.length === 1 && typeof result[0] === 'string') {
+    return result[0].trim();
+  }
+  return null;
+}
+
+function sanitizeAvatarUrl(raw: string): string {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) return '';
+  if (trimmed.startsWith('https://') || trimmed.startsWith('http://') || trimmed.startsWith('./')) {
+    return trimmed.slice(0, 1024);
+  }
+  if (/^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/.test(trimmed)) {
+    return trimmed.slice(0, 65536);
+  }
+  return '';
+}
+
+function extractRoleNames(roles: Array<[DeltaRoleVariant, bigint]>): string[] {
+  if (!Array.isArray(roles)) return [];
+  const names: string[] = [];
+  for (const entry of roles) {
+    if (!Array.isArray(entry) || !entry[0] || typeof entry[0] !== 'object') continue;
+    const key = Object.keys(entry[0])[0];
+    if (key && !names.includes(key)) {
+      names.push(key);
+    }
+  }
+  return names;
 }
 
 const DELTA_RECORDS_FILE = (process.env.DELTA_RECORDS_FILE || '').trim();
@@ -57,8 +212,13 @@ function loadDeltaRecordsFromDisk(): void {
         const did = item.did.trim();
         deltaRecordsByDid.set(did, {
           did,
+          uid: typeof item.uid === 'string' ? item.uid.trim().slice(0, 64) : '',
           username: typeof item.username === 'string' && item.username.trim() ? item.username.trim().slice(0, 80) : did,
+          avatar: typeof item.avatar === 'string' ? sanitizeAvatarUrl(item.avatar) : '',
+          cCode: typeof item.cCode === 'string' ? item.cCode.trim().slice(0, 16) : '',
+          roles: Array.isArray(item.roles) ? item.roles.filter((r: unknown) => typeof r === 'string').slice(0, 10) : [],
           accCanisterId: typeof item.accCanisterId === 'string' ? item.accCanisterId.trim().slice(0, 200) : '',
+          appId: typeof item.appId === 'number' && Number.isInteger(item.appId) && item.appId > 0 ? item.appId : 0,
           authStatus: 'verified',
           authSource: 'delta_miniapp',
           isSuperAdmin: did === DELTA_SUPER_ADMIN_DID,
@@ -66,7 +226,10 @@ function loadDeltaRecordsFromDisk(): void {
             typeof item.firstAuthenticatedAt === 'string' ? item.firstAuthenticatedAt : new Date().toISOString(),
           lastAuthenticatedAt:
             typeof item.lastAuthenticatedAt === 'string' ? item.lastAuthenticatedAt : new Date().toISOString(),
-          authCount: typeof item.authCount === 'number' && Number.isFinite(item.authCount) && item.authCount > 0 ? Math.floor(item.authCount) : 1,
+          authCount:
+            typeof item.authCount === 'number' && Number.isFinite(item.authCount) && item.authCount > 0
+              ? Math.floor(item.authCount)
+              : 1,
         });
       }
     }
@@ -92,18 +255,38 @@ function saveDeltaRecordsToDisk(): void {
 
 loadDeltaRecordsFromDisk();
 
-function upsertDeltaRecord(did: string, username: string, accCanisterId: string): DeltaAuthRecord {
+function upsertDeltaRecord(params: {
+  did: string;
+  uid: string;
+  username: string;
+  avatar: string;
+  cCode: string;
+  roles: string[];
+  accCanisterId: string;
+  appId: number;
+}): DeltaAuthRecord {
   const nowIso = new Date().toISOString();
-  const cleanDid = did.trim().slice(0, 128);
-  const cleanUsername = (username.trim() || (cleanDid === DELTA_SUPER_ADMIN_DID ? DELTA_SUPER_ADMIN_USERNAME : cleanDid)).slice(0, 80);
-  const cleanCanister = accCanisterId.trim().slice(0, 200);
+  const cleanDid = params.did.trim().slice(0, 128);
+  const cleanUid = params.uid.trim().slice(0, 64);
+  const cleanUsername = (
+    params.username.trim() ||
+    (cleanDid === DELTA_SUPER_ADMIN_DID ? DELTA_SUPER_ADMIN_USERNAME : cleanDid)
+  ).slice(0, 80);
+  const cleanAvatar = sanitizeAvatarUrl(params.avatar);
+  const cleanCCode = params.cCode.trim().slice(0, 16);
+  const cleanCanister = params.accCanisterId.trim().slice(0, 200);
   const existing = deltaRecordsByDid.get(cleanDid);
 
   const record: DeltaAuthRecord = existing
     ? {
         ...existing,
+        uid: cleanUid || existing.uid,
         username: cleanUsername || existing.username,
+        avatar: cleanAvatar || existing.avatar,
+        cCode: cleanCCode || existing.cCode,
+        roles: params.roles.length > 0 ? params.roles : existing.roles,
         accCanisterId: cleanCanister || existing.accCanisterId,
+        appId: params.appId || existing.appId,
         authStatus: 'verified',
         authSource: 'delta_miniapp',
         isSuperAdmin: cleanDid === DELTA_SUPER_ADMIN_DID,
@@ -112,8 +295,13 @@ function upsertDeltaRecord(did: string, username: string, accCanisterId: string)
       }
     : {
         did: cleanDid,
+        uid: cleanUid,
         username: cleanUsername,
+        avatar: cleanAvatar,
+        cCode: cleanCCode,
+        roles: params.roles,
         accCanisterId: cleanCanister,
+        appId: params.appId,
         authStatus: 'verified',
         authSource: 'delta_miniapp',
         isSuperAdmin: cleanDid === DELTA_SUPER_ADMIN_DID,
@@ -139,8 +327,10 @@ function signDeltaSession(record: DeltaAuthRecord): string {
   const now = Date.now();
   const payload: DeltaSessionPayload = {
     did: record.did,
+    uid: record.uid,
     username: record.username,
     accCanisterId: record.accCanisterId,
+    appId: record.appId,
     isSuperAdmin: record.did === DELTA_SUPER_ADMIN_DID,
     iat: now,
     exp: now + DELTA_SESSION_TTL_MS,
@@ -181,8 +371,10 @@ function verifyDeltaSession(token: string): DeltaSessionPayload | null {
     }
     return {
       did: payload.did,
+      uid: typeof payload.uid === 'string' ? payload.uid : '',
       username: typeof payload.username === 'string' ? payload.username : payload.did,
       accCanisterId: typeof payload.accCanisterId === 'string' ? payload.accCanisterId : '',
+      appId: typeof payload.appId === 'number' ? payload.appId : 0,
       isSuperAdmin: payload.did === DELTA_SUPER_ADMIN_DID && payload.isSuperAdmin === true,
       iat: typeof payload.iat === 'number' ? payload.iat : 0,
       exp: payload.exp,
@@ -192,7 +384,7 @@ function verifyDeltaSession(token: string): DeltaSessionPayload | null {
   }
 }
 
-function isSafeHttpsVerificationUrl(rawUrl: string): URL | null {
+function isSafeHttpsUrl(rawUrl: string): URL | null {
   let parsed: URL;
   try {
     parsed = new URL(rawUrl);
@@ -331,142 +523,168 @@ async function handleDeltaAuth(req: Request, res: Response): Promise<void> {
   const body = (req.body || {}) as {
     accCanisterId?: unknown;
     dAppIdentToken?: unknown;
+    expiration?: unknown;
+    appId?: unknown;
   };
-  const accCanisterId = typeof body.accCanisterId === 'string' ? body.accCanisterId.trim() : '';
-  const dAppIdentToken = typeof body.dAppIdentToken === 'string' ? body.dAppIdentToken.trim() : '';
 
-  if (
-    !accCanisterId ||
-    accCanisterId.length > 200 ||
-    !dAppIdentToken ||
-    dAppIdentToken.length > 8192
-  ) {
+  const accCanisterId = typeof body.accCanisterId === 'string' ? body.accCanisterId.trim() : '';
+  const rawToken = body.dAppIdentToken;
+  const identityToken: DeltaIdentityToken | null =
+    rawToken && typeof rawToken === 'object'
+      ? (() => {
+          const rec = rawToken as Record<string, unknown>;
+          const did = typeof rec.did === 'string' ? rec.did.trim() : '';
+          const token = typeof rec.token === 'string' ? rec.token.trim() : '';
+          return did && token && did.length <= 128 && token.length <= 4096 ? { did, token } : null;
+        })()
+      : null;
+
+  if (!accCanisterId || accCanisterId.length > 100 || !identityToken) {
     res.status(400).json({
       verified: false,
-      error: 'Valid accCanisterId and dAppIdentToken fields are required.',
-    });
-    return;
-  }
-
-  const verifyUrlRaw = (process.env.DELTA_VERIFY_URL || '').trim();
-  if (!verifyUrlRaw) {
-    res.status(503).json({
-      verified: false,
-      verificationStatus: 'pending_verification_endpoint',
       error:
-        'Delta server-side token verification endpoint is not configured yet. Configure DELTA_VERIFY_URL on the backend server to verify Delta identities.',
+        'Valid accCanisterId and dAppIdentToken ({ did, token }) matching the official Delta AppIdentityToken format are required.',
     });
     return;
   }
 
-  const safeVerifyUrl = isSafeHttpsVerificationUrl(verifyUrlRaw);
-  if (!safeVerifyUrl) {
+  // Validate accCanisterId is a syntactically valid ICP Principal
+  try {
+    Principal.fromText(accCanisterId);
+  } catch {
+    res.status(400).json({
+      verified: false,
+      error: 'Invalid Delta Account Canister ID format.',
+    });
+    return;
+  }
+
+  // Determine authoritative Delta App ID:
+  // If DELTA_APP_ID is configured on the server, enforce it strictly to prevent cross-app token replay.
+  const configuredAppId = getConfiguredDeltaAppId();
+  const clientAppId =
+    typeof body.appId === 'number' && Number.isInteger(body.appId) && body.appId > 0
+      ? body.appId
+      : null;
+
+  if (configuredAppId !== null && clientAppId !== null && clientAppId !== configuredAppId) {
+    res.status(401).json({
+      verified: false,
+      error: 'Delta identity token was issued for a different App ID.',
+    });
+    return;
+  }
+
+  const effectiveAppId = configuredAppId ?? clientAppId;
+  if (effectiveAppId === null) {
     res.status(503).json({
       verified: false,
-      verificationStatus: 'pending_verification_endpoint',
-      error: 'Configured DELTA_VERIFY_URL must be a valid public HTTPS endpoint.',
+      verificationStatus: 'missing_app_id',
+      error:
+        'Unable to determine the registered Delta App ID for dFlix+. Configure DELTA_APP_ID on the backend server or launch inside the Delta Mini App host.',
     });
     return;
   }
 
-  const headers: Record<string, string> = {
-    'Content-Type': 'application/json',
-  };
-  const verifyApiKey = (process.env.DELTA_VERIFY_API_KEY || '').trim();
-  if (verifyApiKey) {
-    headers.Authorization = `Bearer ${verifyApiKey}`;
-  }
-
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 10000);
-  let verifyResponse: globalThis.Response;
-  try {
-    verifyResponse = await fetch(safeVerifyUrl.toString(), {
-      method: 'POST',
-      headers,
-      redirect: 'error',
-      signal: controller.signal,
-      body: JSON.stringify({
-        accCanisterId,
-        dAppIdentToken,
-      }),
-    });
-  } catch {
-    res.status(502).json({
-      verified: false,
-      error: 'Unable to reach the official Delta identity verification service. Please retry.',
-    });
-    return;
-  } finally {
-    clearTimeout(timeout);
-  }
-
-  if (!verifyResponse.ok) {
-    res.status(401).json({
-      verified: false,
-      error: 'Delta identity token could not be verified.',
-    });
-    return;
-  }
-
-  let verifiedPayload: Record<string, unknown>;
-  try {
-    verifiedPayload = (await verifyResponse.json()) as Record<string, unknown>;
-  } catch {
-    res.status(502).json({
-      verified: false,
-      error: 'Invalid response received from the Delta identity verification service.',
-    });
-    return;
-  }
-
-  if (verifiedPayload.verified === false || verifiedPayload.valid === false || verifiedPayload.ok === false) {
-    res.status(401).json({
-      verified: false,
-      error: 'Delta identity token was rejected by the verification service.',
-    });
-    return;
-  }
-
-  const nestedData =
-    verifiedPayload.data && typeof verifiedPayload.data === 'object'
-      ? (verifiedPayload.data as Record<string, unknown>)
-      : null;
-  const nestedUser =
-    verifiedPayload.user && typeof verifiedPayload.user === 'object'
-      ? (verifiedPayload.user as Record<string, unknown>)
-      : null;
-  const nestedDataUser =
-    nestedData?.user && typeof nestedData.user === 'object'
-      ? (nestedData.user as Record<string, unknown>)
-      : null;
-
-  const extractString = (keys: string[]): string => {
-    const sources = [verifiedPayload, nestedData, nestedUser, nestedDataUser];
-    for (const src of sources) {
-      if (!src) continue;
-      for (const key of keys) {
-        const val = src[key];
-        if (typeof val === 'string' && val.trim()) {
-          return val.trim();
+  // Step 1: Reject client-supplied expiration if already elapsed (nanoseconds or milliseconds)
+  if (typeof body.expiration === 'number' || typeof body.expiration === 'string') {
+    const expStr = String(body.expiration).trim();
+    if (/^\d+$/.test(expStr)) {
+      try {
+        const expVal = BigInt(expStr);
+        const nowMs = BigInt(Date.now());
+        // ICP timestamps are typically nanoseconds (>= 1e16), JS timestamps are milliseconds (~1.7e12)
+        const nowComparable = expVal > 10_000_000_000_000_000n ? nowMs * 1_000_000n : expVal > 10_000_000_000_000n ? nowMs * 1_000n : nowMs;
+        if (expVal > 0n && expVal <= nowComparable) {
+          res.status(401).json({
+            verified: false,
+            error: 'Delta identity token has expired. Please re-authenticate.',
+          });
+          return;
         }
+      } catch {
+        // Ignore unparseable optional expiration; on-chain canister query remains authoritative
       }
     }
-    return '';
-  };
+  }
 
-  const verifiedDid = extractString(['did', 'DID', 'deltaDid', 'userId']);
-  const verifiedUsername = extractString(['username', 'userName', 'name', 'displayName']);
-
-  if (!verifiedDid || verifiedDid.length > 128) {
-    res.status(401).json({
+  // Step 2: Verify on Delta's official Main Canister (ojpsk-siaaa-aaaam-adtea-cai) that
+  // accCanisterId is the authoritative Delta Account Canister owning this DID.
+  // Prevents spoofed/attacker-controlled ICP canisters from forging identity claims.
+  let authoritativeCanisterId: string | null;
+  try {
+    authoritativeCanisterId = await resolveAuthoritativeAccountCanister(identityToken.did);
+  } catch (err) {
+    console.error('Delta Main Canister lookup failed:', err instanceof Error ? err.message : String(err));
+    res.status(502).json({
       verified: false,
-      error: 'Delta identity verification did not return a verified DID.',
+      error: 'Unable to reach the Delta Main Canister on ICP to verify account canister ownership. Please retry.',
     });
     return;
   }
 
-  const record = upsertDeltaRecord(verifiedDid, verifiedUsername, accCanisterId);
+  if (!authoritativeCanisterId || authoritativeCanisterId !== accCanisterId) {
+    res.status(401).json({
+      verified: false,
+      error: 'Account canister verification failed: canister does not match the official Delta account canister for this DID.',
+    });
+    return;
+  }
+
+  // Step 3: Official Delta `buildAcctClient` + `account.getDAppAcctInfo(identityToken, appId)` verification
+  // against the verified Delta Account Canister on ICP.
+  let acctInfo: DeltaOnChainAcctInfo;
+  try {
+    const { account, identityToken: verifiedTokenArg } = buildAcctClient(authoritativeCanisterId, identityToken);
+    acctInfo = await account.getDAppAcctInfo(verifiedTokenArg, BigInt(effectiveAppId));
+  } catch (err) {
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    if (rawMsg.includes('theAppHasNotBeenAuthorizedByOwner')) {
+      res.status(401).json({
+        verified: false,
+        error: 'This Delta account has not authorized dFlix+ or the identity token is invalid. Please re-authenticate in Delta.',
+      });
+      return;
+    }
+    if (rawMsg.includes('IC0406') || rawMsg.includes('Reject code: 4') || rawMsg.includes('Reject code: 5')) {
+      res.status(401).json({
+        verified: false,
+        error: 'Delta Account Canister rejected the identity token. Please sign in again.',
+      });
+      return;
+    }
+    console.error('Delta Account Canister verification failed:', rawMsg);
+    res.status(502).json({
+      verified: false,
+      error: 'Unable to verify identity with the Delta Account Canister right now. Please retry.',
+    });
+    return;
+  }
+
+  const verifiedUid = acctInfo.uid !== undefined && acctInfo.uid !== null ? acctInfo.uid.toString() : '';
+  const verifiedNickname = typeof acctInfo.nickname === 'string' ? acctInfo.nickname.trim() : '';
+  const verifiedAvatar = typeof acctInfo.avatar === 'string' ? acctInfo.avatar : '';
+  const verifiedCCode = typeof acctInfo.cCode === 'string' ? acctInfo.cCode.trim() : '';
+  const verifiedRoles = extractRoleNames(acctInfo.roles);
+
+  if (!verifiedUid || verifiedUid === '0') {
+    res.status(401).json({
+      verified: false,
+      error: 'Delta Account Canister did not return a valid verified UID.',
+    });
+    return;
+  }
+
+  const record = upsertDeltaRecord({
+    did: identityToken.did,
+    uid: verifiedUid,
+    username: verifiedNickname,
+    avatar: verifiedAvatar,
+    cCode: verifiedCCode,
+    roles: verifiedRoles,
+    accCanisterId: authoritativeCanisterId,
+    appId: effectiveAppId,
+  });
   const sessionToken = signDeltaSession(record);
 
   res.json({
@@ -475,8 +693,13 @@ async function handleDeltaAuth(req: Request, res: Response): Promise<void> {
     sessionToken,
     user: {
       did: record.did,
+      uid: record.uid,
       username: record.username,
+      avatar: record.avatar,
+      cCode: record.cCode,
+      roles: record.roles,
       accCanisterId: record.accCanisterId,
+      appId: record.appId,
       verified: true,
       isSuperAdmin: record.did === DELTA_SUPER_ADMIN_DID,
       authStatus: record.authStatus,
@@ -504,8 +727,13 @@ function handleDeltaSession(req: Request, res: Response): void {
     verified: true,
     user: {
       did: session.did,
+      uid: record?.uid || session.uid,
       username: record?.username || session.username,
+      avatar: record?.avatar || '',
+      cCode: record?.cCode || '',
+      roles: record?.roles || [],
       accCanisterId: record?.accCanisterId || session.accCanisterId,
+      appId: record?.appId || session.appId,
       verified: true,
       isSuperAdmin: session.did === DELTA_SUPER_ADMIN_DID && session.isSuperAdmin,
       authStatus: 'verified',
@@ -541,8 +769,12 @@ async function handleAdminDeltaUsers(req: Request, res: Response): Promise<void>
   const records = Array.from(deltaRecordsByDid.values())
     .map((r) => ({
       did: r.did,
+      uid: r.uid,
       username: r.username,
+      cCode: r.cCode,
+      roles: r.roles,
       accCanisterId: r.accCanisterId,
+      appId: r.appId,
       authStatus: r.authStatus,
       authSource: r.authSource,
       isSuperAdmin: r.did === DELTA_SUPER_ADMIN_DID,

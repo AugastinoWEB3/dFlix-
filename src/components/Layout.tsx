@@ -19,6 +19,7 @@ import {
 import { BrandLogo } from './BrandLogo';
 import { useAuth } from '../context/AuthContext';
 import { useI18n } from '../i18n/i18nContext';
+import { safeUrl } from '../lib/sanitize';
 import type { AppRoute } from '../types';
 
 interface LayoutProps {
@@ -46,6 +47,10 @@ export const Layout: React.FC<LayoutProps> = ({
     logout,
   } = useAuth();
   const hasActiveAccount = Boolean(user || deltaUser);
+  const headerAvatarUrl =
+    isDeltaEnv && deltaUser
+      ? safeUrl(deltaUser.avatar || profile?.photoURL || user?.photoURL || '')
+      : safeUrl(profile?.photoURL || user?.photoURL || '');
   const { t } = useI18n();
   const [scrolled, setScrolled] = useState(false);
   const [userMenuOpen, setUserMenuOpen] = useState(false);
@@ -186,9 +191,9 @@ export const Layout: React.FC<LayoutProps> = ({
                   aria-label={t('nav.profile')}
                   className="flex items-center gap-2 p-1 rounded-lg hover:bg-black/5 dark:hover:bg-white/10 transition-colors shrink-0"
                 >
-                  {profile?.photoURL || user?.photoURL ? (
+                  {headerAvatarUrl ? (
                     <img
-                      src={profile?.photoURL || user?.photoURL || ''}
+                      src={headerAvatarUrl}
                       alt={effectiveDisplayName}
                       referrerPolicy="no-referrer"
                       className="w-8 h-8 rounded-full object-cover border border-[#FF7A00]/60"

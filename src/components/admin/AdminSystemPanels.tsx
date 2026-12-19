@@ -1553,7 +1553,7 @@ export const DeltaUsersAdminPanel: React.FC<{
             Delta Mini App Users ({records.length})
           </span>
           <span className="text-[11px] font-mono text-[#FF7A00]">
-            Source: Delta Ecosystem SDK
+            Source: Delta ICP Canisters
           </span>
         </div>
 
@@ -1568,7 +1568,9 @@ export const DeltaUsersAdminPanel: React.FC<{
             <thead className="bg-[#F4F6F5] dark:bg-[#111111] text-[#3A5448] dark:text-[#B3B3B3]">
               <tr>
                 <th className="px-4 py-2.5 text-start font-semibold">Username</th>
+                <th className="px-4 py-2.5 text-start font-semibold">UID</th>
                 <th className="px-4 py-2.5 text-start font-semibold">Verified DID</th>
+                <th className="px-4 py-2.5 text-start font-semibold">Country</th>
                 <th className="px-4 py-2.5 text-start font-semibold">Auth Source</th>
                 <th className="px-4 py-2.5 text-start font-semibold">Status</th>
                 <th className="px-4 py-2.5 text-start font-semibold">First Auth</th>
@@ -1579,13 +1581,13 @@ export const DeltaUsersAdminPanel: React.FC<{
             <tbody className="divide-y divide-[#DDE4E0] dark:divide-[#2A2A2A]/70">
               {loading ? (
                 <tr>
-                  <td colSpan={7} className="px-4 py-8 text-center text-[#3A5448] dark:text-[#B3B3B3]">
+                  <td colSpan={9} className="px-4 py-8 text-center text-[#3A5448] dark:text-[#B3B3B3]">
                     Loading Delta authentication records...
                   </td>
                 </tr>
               ) : records.length === 0 ? (
                 <tr>
-                  <td colSpan={7} className="px-4 py-8 text-center text-[#3A5448] dark:text-[#B3B3B3]">
+                  <td colSpan={9} className="px-4 py-8 text-center text-[#3A5448] dark:text-[#B3B3B3]">
                     No verified Delta Mini App authentications recorded yet.
                   </td>
                 </tr>
@@ -1600,7 +1602,9 @@ export const DeltaUsersAdminPanel: React.FC<{
                         </span>
                       )}
                     </td>
+                    <td className="px-4 py-3 font-mono whitespace-nowrap">{rec.uid || '—'}</td>
                     <td className="px-4 py-3 font-mono whitespace-nowrap">{rec.did}</td>
+                    <td className="px-4 py-3 whitespace-nowrap">{rec.cCode || '—'}</td>
                     <td className="px-4 py-3 whitespace-nowrap">Delta Mini App</td>
                     <td className="px-4 py-3 whitespace-nowrap text-green-600 dark:text-green-400 font-semibold">
                       Verified

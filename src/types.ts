@@ -450,15 +450,33 @@ export type DeltaAuthState =
   | 'unverified'
   | 'error';
 
+/**
+ * Official Delta Candid type: `type IdentityToken = record { did: DID; token: Token; };`
+ */
+export interface DeltaIdentityToken {
+  did: string;
+  token: string;
+}
+
+/**
+ * Official Delta Mini App authByIdentToken() response matching `AppIdentityToken`.
+ */
 export interface DeltaAuthTokenResult {
   accCanisterId: string;
-  dAppIdentToken: string;
+  dAppIdentToken: DeltaIdentityToken;
+  expiration?: string | number;
+  appId?: number;
 }
 
 export interface DeltaVerifiedUser {
   did: string;
+  uid: string;
   username: string;
+  avatar: string;
+  cCode: string;
+  roles: string[];
   accCanisterId: string;
+  appId: number;
   verified: boolean;
   isSuperAdmin: boolean;
   authStatus: 'verified';
@@ -470,8 +488,12 @@ export interface DeltaVerifiedUser {
 
 export interface DeltaAuthRecord {
   did: string;
+  uid: string;
   username: string;
+  cCode: string;
+  roles: string[];
   accCanisterId: string;
+  appId: number;
   authStatus: 'verified';
   authSource: 'delta_miniapp';
   isSuperAdmin: boolean;

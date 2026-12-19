@@ -78,6 +78,11 @@ export const AuthModal: React.FC<AuthModalProps> = ({ open, onClose }) => {
                 <p className="text-xs font-mono text-[#3A5448] dark:text-[#B3B3B3]">
                   DID: {deltaUser.did}
                 </p>
+                {deltaUser.uid && (
+                  <p className="text-xs font-mono text-[#3A5448] dark:text-[#B3B3B3]">
+                    UID: {deltaUser.uid}
+                  </p>
+                )}
               </div>
             ) : (
               <>
