@@ -44,8 +44,10 @@ import {
 import {
   deleteDeltaCloudComment,
   fetchAllDeltaCloudCommentsForAdmin,
+  fetchDeltaRewardedAdConfig,
   fetchDeltaUsersForAdmin,
   moderateDeltaCloudComment,
+  saveDeltaRewardedAdConfig,
 } from '../../services/deltaAuthService';
 import { useAuth } from '../../context/AuthContext';
 import { useI18n } from '../../i18n/i18nContext';
@@ -1486,9 +1488,34 @@ export const SystemSettingsPanel: React.FC<{
   onNotify: (msg: string) => void;
 }> = ({ config, onRefresh, onNotify }) => {
   const { t } = useI18n();
+  const { getAdminBearerToken } = useAuth();
   const [siteName, setSiteName] = useState(config?.siteName || 'dFlix+');
   const [supportEmail, setSupportEmail] = useState(config?.supportEmail || 'support@dflixplus.com');
   const [saving, setSaving] = useState(false);
+
+  // Minimal Delta Rewarded Ads display controls (DApp owner monetization only)
+  const [adsEnabled, setAdsEnabled] = useState(true);
+  const [adsShowOnHome, setAdsShowOnHome] = useState(true);
+  const [adsAppId, setAdsAppId] = useState<number | null>(null);
+  const [loadingAdsCfg, setLoadingAdsCfg] = useState(true);
+  const [savingAdsCfg, setSavingAdsCfg] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    fetchDeltaRewardedAdConfig()
+      .then((cfg) => {
+        if (!active) return;
+        setAdsEnabled(cfg.enabled);
+        setAdsShowOnHome(cfg.showOnHome);
+        setAdsAppId(cfg.appId);
+      })
+      .finally(() => {
+        if (active) setLoadingAdsCfg(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -1506,6 +1533,30 @@ export const SystemSettingsPanel: React.FC<{
       onNotify('System settings updated.');
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleSaveAdsConfig = async () => {
+    setSavingAdsCfg(true);
+    try {
+      const token = await getAdminBearerToken();
+      if (!token) {
+        onNotify('Super Admin authorization token is unavailable. Please sign in again.');
+        return;
+      }
+      const saved = await saveDeltaRewardedAdConfig(token, {
+        enabled: adsEnabled,
+        showOnHome: adsShowOnHome,
+      });
+      setAdsEnabled(saved.enabled);
+      setAdsShowOnHome(saved.showOnHome);
+      setAdsAppId(saved.appId);
+      await onRefresh();
+      onNotify('Delta Watch Ad display settings saved.');
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Unable to save Watch Ad settings.');
+    } finally {
+      setSavingAdsCfg(false);
     }
   };
 
@@ -1557,6 +1608,57 @@ export const SystemSettingsPanel: React.FC<{
           {saving ? t('action.saving') : t('action.save')}
         </button>
       </form>
+
+      {/* Minimal Delta Rewarded Ads Home Display Controls */}
+      <div className="rounded-xl border border-[#DDE4E0] dark:border-[#2A2A2A] bg-[#FFFFFF] dark:bg-[#181818] p-6 space-y-4">
+        <div className="space-y-1">
+          <h3 className="font-display text-base font-bold text-[#081F16] dark:text-white">
+            Delta Rewarded Ads (Watch Ad)
+          </h3>
+          <p className="text-xs text-[#3A5448] dark:text-[#B3B3B3] leading-relaxed">
+            Controls visibility of the voluntary Watch Ad card inside the Delta Mini App. Rewards accrue strictly to the dFlix+ DApp ({adsAppId ? `App ID ${adsAppId}` : 'App ID 65'}) via Delta&apos;s official USCT settlement page—never to individual user accounts.
+          </p>
+        </div>
+
+        {loadingAdsCfg ? (
+          <p className="text-xs text-[#3A5448] dark:text-[#B3B3B3]">Loading Watch Ad settings...</p>
+        ) : (
+          <div className="space-y-3 text-xs">
+            <label className="flex items-center justify-between gap-3 py-2 border-b border-[#DDE4E0]/60 dark:border-[#2A2A2A]/50 cursor-pointer">
+              <span className="font-medium text-[#081F16] dark:text-white">
+                Enable Watch Ad section
+              </span>
+              <input
+                type="checkbox"
+                checked={adsEnabled}
+                onChange={(e) => setAdsEnabled(e.target.checked)}
+                className="h-4 w-4 accent-[#FF7A00]"
+              />
+            </label>
+            <label className="flex items-center justify-between gap-3 py-2 cursor-pointer">
+              <span className="font-medium text-[#081F16] dark:text-white">
+                Show Watch Ad on Home page
+              </span>
+              <input
+                type="checkbox"
+                checked={adsShowOnHome}
+                disabled={!adsEnabled}
+                onChange={(e) => setAdsShowOnHome(e.target.checked)}
+                className="h-4 w-4 accent-[#FF7A00] disabled:opacity-50"
+              />
+            </label>
+
+            <button
+              type="button"
+              disabled={savingAdsCfg}
+              onClick={() => void handleSaveAdsConfig()}
+              className="px-5 py-2.5 rounded-lg bg-[#FF7A00] hover:bg-[#E56D00] text-white text-xs font-semibold disabled:opacity-50"
+            >
+              {savingAdsCfg ? t('action.saving') : 'Save Watch Ad Settings'}
+            </button>
+          </div>
+        )}
+      </div>
     </div>
   );
 };

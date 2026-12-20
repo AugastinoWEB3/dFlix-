@@ -446,6 +446,13 @@ export const BRAND_ASSETS = {
 
 export const DELTA_SUPER_ADMIN_DID = 'D2YU0FEB5P3R5';
 export const DELTA_SUPER_ADMIN_USERNAME = 'Augastino';
+export const DEFAULT_DELTA_APP_ID = 65;
+
+export interface DeltaRewardedAdConfig {
+  enabled: boolean;
+  showOnHome: boolean;
+  appId: number | null;
+}
 
 export type DeltaAuthState =
   | 'idle'

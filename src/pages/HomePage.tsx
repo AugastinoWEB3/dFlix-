@@ -2,10 +2,12 @@ import React, { useMemo, useRef } from 'react';
 import { ChevronLeft, ChevronRight } from 'lucide-react';
 import { HeroCarousel } from '../components/HeroCarousel';
 import { CardSkeletonRow, LandscapeCard, PosterCard } from '../components/ContentCard';
+import { SupportAdCard } from '../components/SupportAdCard';
 import { useI18n } from '../i18n/i18nContext';
 import { useAuth } from '../context/AuthContext';
 import type {
   AppRoute,
+  DeltaRewardedAdConfig,
   HeroBanner,
   Movie,
   MyListItem,
@@ -25,6 +27,7 @@ interface HomePageProps {
   myList: MyListItem[];
   deltaViewCounts?: Record<string, number>;
   deltaLikeCounts?: Record<string, number>;
+  rewardedAdConfig?: DeltaRewardedAdConfig | null;
   loading: boolean;
   seeding: boolean;
   onSeedCatalog: () => void;
@@ -104,6 +107,7 @@ export const HomePage: React.FC<HomePageProps> = ({
   myList,
   deltaViewCounts = {},
   deltaLikeCounts = {},
+  rewardedAdConfig = null,
   loading,
   seeding,
   onSeedCatalog,
@@ -575,6 +579,9 @@ export const HomePage: React.FC<HomePageProps> = ({
                 ))}
               </MediaRail>
             )}
+
+            {/* Voluntary Delta Rewarded Ad (hidden outside supported Delta Mini App or when disabled in Admin) */}
+            <SupportAdCard config={rewardedAdConfig} />
 
             {/* Latest News */}
             {news.length > 0 && (

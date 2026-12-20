@@ -56,6 +56,7 @@ import {
   fetchDeltaCloudLikedKeys,
   fetchDeltaMyList,
   fetchDeltaNotificationState,
+  fetchDeltaRewardedAdConfig,
   fetchDeltaViewCounts,
   markDeltaNotificationsRead,
   recordDeltaPageView,
@@ -68,6 +69,7 @@ import type {
   AdminSection,
   AppRoute,
   CategoryItem,
+  DeltaRewardedAdConfig,
   GenreItem,
   HeroBanner,
   Movie,
@@ -233,6 +235,7 @@ const AppShell: React.FC = () => {
   const [likedIds, setLikedIds] = useState<Set<string>>(new Set());
   const [deltaLikeCounts, setDeltaLikeCounts] = useState<Record<string, number>>({});
   const [deltaViewCounts, setDeltaViewCounts] = useState<Record<string, number>>({});
+  const [rewardedAdConfig, setRewardedAdConfig] = useState<DeltaRewardedAdConfig | null>(null);
   const [readNotificationIds, setReadNotificationIds] = useState<Set<string>>(new Set());
   const [deletedNotificationIds, setDeletedNotificationIds] = useState<Set<string>>(new Set());
 
@@ -360,6 +363,11 @@ const AppShell: React.FC = () => {
       void fetchDeltaViewCounts()
         .then((counts) => {
           if (!cancelled) setDeltaViewCounts(counts);
+        })
+        .catch(() => undefined);
+      void fetchDeltaRewardedAdConfig()
+        .then((cfg) => {
+          if (!cancelled) setRewardedAdConfig(cfg);
         })
         .catch(() => undefined);
 
@@ -523,6 +531,9 @@ const AppShell: React.FC = () => {
         .catch(() => undefined);
       void fetchDeltaViewCounts()
         .then((counts) => setDeltaViewCounts(counts))
+        .catch(() => undefined);
+      void fetchDeltaRewardedAdConfig()
+        .then((cfg) => setRewardedAdConfig(cfg))
         .catch(() => undefined);
     } finally {
       setCatalogLoading(false);
@@ -1110,6 +1121,7 @@ const AppShell: React.FC = () => {
             myList={myList}
             deltaViewCounts={deltaViewCounts}
             deltaLikeCounts={deltaLikeCounts}
+            rewardedAdConfig={rewardedAdConfig}
             loading={catalogLoading}
             seeding={seeding}
             onSeedCatalog={() => void handleSeedFromHome()}

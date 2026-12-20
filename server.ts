@@ -765,6 +765,7 @@ function loadDeltaInteractionsFromDisk(): void {
       contentViews?: unknown;
       viewTotals?: unknown;
       searchLogs?: unknown;
+      rewardedAdsConfig?: unknown;
     };
     if (Array.isArray(parsed.comments)) {
       for (const item of parsed.comments) {
@@ -984,6 +985,11 @@ function loadDeltaInteractionsFromDisk(): void {
       const prev = deltaViewTotalsByKey.get(k) || 0;
       if (cnt > prev) deltaViewTotalsByKey.set(k, cnt);
     }
+    if (parsed.rewardedAdsConfig && typeof parsed.rewardedAdsConfig === 'object') {
+      const cfg = parsed.rewardedAdsConfig as Record<string, unknown>;
+      if (typeof cfg.enabled === 'boolean') deltaRewardedAdsConfig.enabled = cfg.enabled;
+      if (typeof cfg.showOnHome === 'boolean') deltaRewardedAdsConfig.showOnHome = cfg.showOnHome;
+    }
   } catch (err) {
     console.error('Failed to load Delta interactions:', err instanceof Error ? err.message : String(err));
   }
@@ -1015,6 +1021,7 @@ function saveDeltaInteractionsToDisk(): void {
           contentViews: Array.from(deltaContentViewsByKey.values()),
           viewTotals: Object.fromEntries(deltaViewTotalsByKey.entries()),
           searchLogs: deltaSearchLogs,
+          rewardedAdsConfig: deltaRewardedAdsConfig,
         },
         null,
         2
@@ -1026,6 +1033,11 @@ function saveDeltaInteractionsToDisk(): void {
     console.error('Failed to persist Delta interactions:', err instanceof Error ? err.message : String(err));
   }
 }
+
+const deltaRewardedAdsConfig: { enabled: boolean; showOnHome: boolean } = {
+  enabled: true,
+  showOnHome: true,
+};
 
 loadDeltaInteractionsFromDisk();
 
@@ -2409,6 +2421,57 @@ async function handleAdminDeltaAnalytics(req: Request, res: Response): Promise<v
   res.json({ users, sessions, searchLogs, contentViews, viewCountsByKey });
 }
 
+function handleGetDeltaAdsConfig(_req: Request, res: Response): void {
+  res.json({
+    enabled: Boolean(deltaRewardedAdsConfig.enabled),
+    showOnHome: Boolean(deltaRewardedAdsConfig.showOnHome),
+    appId: getConfiguredDeltaAppId(),
+  });
+}
+
+async function handleAdminUpdateDeltaAdsConfig(req: Request, res: Response): Promise<void> {
+  const token = extractBearerToken(req);
+  if (!token) {
+    res.status(401).json({ error: 'Administrator authentication is required.' });
+    return;
+  }
+
+  let authorized = false;
+  const deltaSession = verifyDeltaSession(token);
+  if (deltaSession) {
+    authorized =
+      deltaSession.did === DELTA_SUPER_ADMIN_DID && deltaSession.isSuperAdmin === true;
+  } else {
+    authorized = await verifyFirebaseSuperAdminToken(token);
+  }
+
+  if (!authorized) {
+    res.status(403).json({ error: 'Forbidden: Super Admin authorization required.' });
+    return;
+  }
+
+  const body = (req.body || {}) as { enabled?: unknown; showOnHome?: unknown };
+  if (typeof body.enabled !== 'boolean' && typeof body.showOnHome !== 'boolean') {
+    res.status(400).json({ error: 'Provide enabled and/or showOnHome boolean settings.' });
+    return;
+  }
+
+  if (typeof body.enabled === 'boolean') {
+    deltaRewardedAdsConfig.enabled = body.enabled;
+  }
+  if (typeof body.showOnHome === 'boolean') {
+    deltaRewardedAdsConfig.showOnHome = body.showOnHome;
+  }
+
+  saveDeltaInteractionsToDisk();
+  res.json({
+    ok: true,
+    enabled: deltaRewardedAdsConfig.enabled,
+    showOnHome: deltaRewardedAdsConfig.showOnHome,
+    appId: getConfiguredDeltaAppId(),
+  });
+}
+
 async function handleAdminDeltaUsers(req: Request, res: Response): Promise<void> {
   const token = extractBearerToken(req);
   if (!token) {
@@ -3195,8 +3258,16 @@ async function startServer(): Promise<void> {
     void handleAdminGetAllDeltaComments(req, res);
   });
 
+  app.get('/api/delta/ads/config', (req, res) => {
+    handleGetDeltaAdsConfig(req, res);
+  });
+
   app.get('/api/admin/delta-analytics', (req, res) => {
     void handleAdminDeltaAnalytics(req, res);
+  });
+
+  app.post('/api/admin/delta-ads/config', (req, res) => {
+    void handleAdminUpdateDeltaAdsConfig(req, res);
   });
 
   app.post('/api/translate-article', (req, res) => {

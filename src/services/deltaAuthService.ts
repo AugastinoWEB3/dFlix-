@@ -1,4 +1,5 @@
 import { normalizeDeltaAvatar, safeAvatarUrl } from '../lib/sanitize';
+import { DEFAULT_DELTA_APP_ID } from '../types';
 import type {
   CommentItem,
   DeltaAnalyticsPayload,
@@ -7,11 +8,20 @@ import type {
   DeltaCloudBridgeMode,
   DeltaIdentityToken,
   DeltaNotificationState,
+  DeltaRewardedAdConfig,
   DeltaVerifiedUser,
   MyListItem,
   NotificationCategoryPreferences,
   TrackedContentViewType,
 } from '../types';
+
+export interface DeltaAdPlusListener {
+  onShow?: () => void;
+  onError?: (errorCode: number | string, errorMessage: string) => void;
+  onClick?: () => void;
+  onClose?: () => void;
+  onReward?: (amount: number | string) => void;
+}
 
 declare global {
   interface Window {
@@ -30,6 +40,8 @@ declare global {
       listAvatarNickname?: (dids: string[]) => Promise<unknown>;
       languageCode?: string | (() => Promise<string>);
       toast?: (content: string) => void;
+      adPlusListener?: DeltaAdPlusListener;
+      showAdPlusReward?: (dappId: number) => void | Promise<unknown>;
     };
   }
 }
@@ -1017,3 +1029,98 @@ export async function fetchDeltaAnalyticsForAdmin(
   }
 }
 
+/**
+ * Checks whether the official Delta Rewarded Ads SDK method (`window.delta.showAdPlusReward`)
+ * is available in the current WebView environment.
+ */
+export function isDeltaRewardedAdSupported(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    typeof window.delta === 'object' &&
+    window.delta !== null &&
+    typeof window.delta.showAdPlusReward === 'function'
+  );
+}
+
+/**
+ * Resolves the public numeric Delta DApp ID used by `window.delta.showAdPlusReward(dappId)`.
+ * Priority: runtime `window.delta.AppId` -> backend `DELTA_APP_ID` -> `VITE_DELTA_APP_ID` -> `65`.
+ * Never uses or exposes private credentials or access tokens.
+ */
+export async function resolveDeltaRewardedAdAppId(configAppId?: number | null): Promise<number> {
+  const hostAppId = await getDeltaHostAppId();
+  if (typeof hostAppId === 'number' && Number.isInteger(hostAppId) && hostAppId > 0) {
+    return hostAppId;
+  }
+  if (typeof configAppId === 'number' && Number.isInteger(configAppId) && configAppId > 0) {
+    return configAppId;
+  }
+  const envRaw =
+    typeof import.meta !== 'undefined' &&
+    import.meta.env &&
+    typeof import.meta.env.VITE_DELTA_APP_ID === 'string'
+      ? import.meta.env.VITE_DELTA_APP_ID.trim()
+      : '';
+  if (/^\d+$/.test(envRaw)) {
+    const parsed = Number(envRaw);
+    if (Number.isSafeInteger(parsed) && parsed > 0) {
+      return parsed;
+    }
+  }
+  return DEFAULT_DELTA_APP_ID;
+}
+
+export async function fetchDeltaRewardedAdConfig(): Promise<DeltaRewardedAdConfig> {
+  const fallback: DeltaRewardedAdConfig = {
+    enabled: true,
+    showOnHome: true,
+    appId: DEFAULT_DELTA_APP_ID,
+  };
+  const apiBase = resolveBackendApiBaseUrl();
+  try {
+    const response = await fetch(`${apiBase}/api/delta/ads/config`, {
+      method: 'GET',
+    });
+    if (!response.ok) return fallback;
+    const payload = (await response.json()) as Partial<DeltaRewardedAdConfig>;
+    return {
+      enabled: typeof payload.enabled === 'boolean' ? payload.enabled : true,
+      showOnHome: typeof payload.showOnHome === 'boolean' ? payload.showOnHome : true,
+      appId:
+        typeof payload.appId === 'number' && Number.isInteger(payload.appId) && payload.appId > 0
+          ? payload.appId
+          : DEFAULT_DELTA_APP_ID,
+    };
+  } catch {
+    return fallback;
+  }
+}
+
+export async function saveDeltaRewardedAdConfig(
+  bearerToken: string,
+  input: { enabled?: boolean; showOnHome?: boolean }
+): Promise<DeltaRewardedAdConfig> {
+  const apiBase = resolveBackendApiBaseUrl();
+  const response = await fetch(`${apiBase}/api/admin/delta-ads/config`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${bearerToken}`,
+    },
+    body: JSON.stringify(input),
+  });
+  const payload = (await response.json().catch(() => ({}))) as Partial<DeltaRewardedAdConfig> & {
+    error?: string;
+  };
+  if (!response.ok) {
+    throw new Error(payload.error || 'Unable to update Watch Ad settings.');
+  }
+  return {
+    enabled: typeof payload.enabled === 'boolean' ? payload.enabled : true,
+    showOnHome: typeof payload.showOnHome === 'boolean' ? payload.showOnHome : true,
+    appId:
+      typeof payload.appId === 'number' && Number.isInteger(payload.appId) && payload.appId > 0
+        ? payload.appId
+        : DEFAULT_DELTA_APP_ID,
+  };
+}
