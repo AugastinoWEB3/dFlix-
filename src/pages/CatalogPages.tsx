@@ -11,6 +11,8 @@ interface MoviesPageProps {
   categories: CategoryItem[];
   genres: GenreItem[];
   myList: MyListItem[];
+  deltaViewCounts?: Record<string, number>;
+  deltaLikeCounts?: Record<string, number>;
   loading: boolean;
   onToggleList: (item: Omit<MyListItem, 'id' | 'userId' | 'addedAt'>) => void;
   onNavigate: (route: AppRoute) => void;
@@ -21,6 +23,8 @@ export const MoviesPage: React.FC<MoviesPageProps> = ({
   categories,
   genres,
   myList,
+  deltaViewCounts = {},
+  deltaLikeCounts = {},
   loading,
   onToggleList,
   onNavigate,
@@ -65,14 +69,24 @@ export const MoviesPage: React.FC<MoviesPageProps> = ({
       );
     }
     if (sortBy === 'views') {
-      list.sort((a, b) => b.viewsCount - a.viewsCount);
+      list.sort(
+        (a, b) =>
+          (b.viewsCount || 0) +
+          (deltaViewCounts[`movie_${b.id}`] || 0) -
+          ((a.viewsCount || 0) + (deltaViewCounts[`movie_${a.id}`] || 0))
+      );
     } else if (sortBy === 'likes') {
-      list.sort((a, b) => b.likesCount - a.likesCount);
+      list.sort(
+        (a, b) =>
+          (b.likesCount || 0) +
+          (deltaLikeCounts[`movie_${b.id}`] || 0) -
+          ((a.likesCount || 0) + (deltaLikeCounts[`movie_${a.id}`] || 0))
+      );
     } else {
       list.sort((a, b) => b.releaseYear - a.releaseYear || (b.createdAt?.toMillis?.() || 0) - (a.createdAt?.toMillis?.() || 0));
     }
     return list;
-  }, [movies, searchText, selectedCategory, selectedGenre, sortBy, tab]);
+  }, [deltaLikeCounts, deltaViewCounts, movies, searchText, selectedCategory, selectedGenre, sortBy, tab]);
 
   const hasFilters = Boolean(selectedGenre || selectedCategory || searchText || tab !== 'all');
 
@@ -395,6 +409,8 @@ export const SeriesPage: React.FC<SeriesPageProps> = ({
 interface VideosPageProps {
   videos: VideoItem[];
   categories: CategoryItem[];
+  deltaViewCounts?: Record<string, number>;
+  deltaLikeCounts?: Record<string, number>;
   loading: boolean;
   onNavigate: (route: AppRoute) => void;
 }
@@ -410,7 +426,14 @@ const DEFAULT_VIDEO_CATEGORIES = [
   'Other',
 ];
 
-export const VideosPage: React.FC<VideosPageProps> = ({ videos, categories, loading, onNavigate }) => {
+export const VideosPage: React.FC<VideosPageProps> = ({
+  videos,
+  categories,
+  deltaViewCounts = {},
+  deltaLikeCounts = {},
+  loading,
+  onNavigate,
+}) => {
   const { t, formatDate, formatNumber } = useI18n();
   const [selectedCat, setSelectedCat] = useState('');
   const [searchText, setSearchText] = useState('');
@@ -436,10 +459,23 @@ export const VideosPage: React.FC<VideosPageProps> = ({ videos, categories, load
           v.creatorName.toLowerCase().includes(q)
       );
     }
-    if (sortBy === 'views') list.sort((a, b) => b.viewsCount - a.viewsCount);
-    else if (sortBy === 'likes') list.sort((a, b) => b.likesCount - a.likesCount);
+    if (sortBy === 'views') {
+      list.sort(
+        (a, b) =>
+          (b.viewsCount || 0) +
+          (deltaViewCounts[`video_${b.id}`] || 0) -
+          ((a.viewsCount || 0) + (deltaViewCounts[`video_${a.id}`] || 0))
+      );
+    } else if (sortBy === 'likes') {
+      list.sort(
+        (a, b) =>
+          (b.likesCount || 0) +
+          (deltaLikeCounts[`video_${b.id}`] || 0) -
+          ((a.likesCount || 0) + (deltaLikeCounts[`video_${a.id}`] || 0))
+      );
+    }
     return list;
-  }, [searchText, selectedCat, sortBy, videos]);
+  }, [deltaLikeCounts, deltaViewCounts, searchText, selectedCat, sortBy, videos]);
 
   return (
     <div className="max-w-[1440px] mx-auto px-4 sm:px-6 lg:px-8 py-8 sm:py-10 space-y-8">
@@ -533,8 +569,8 @@ export const VideosPage: React.FC<VideosPageProps> = ({ videos, categories, load
               fallbackType="video"
               meta={[
                 v.category,
-                `${formatNumber(v.viewsCount)} ${t('detail.views')}`,
-                `${formatNumber(v.likesCount)} ${t('detail.likes')}`,
+                `${formatNumber((v.viewsCount || 0) + (deltaViewCounts[`video_${v.id}`] || 0))} ${t('detail.views')}`,
+                `${formatNumber((v.likesCount || 0) + (deltaLikeCounts[`video_${v.id}`] || 0))} ${t('detail.likes')}`,
                 formatDate(v.uploadDate),
               ]}
               onOpen={() => onNavigate({ page: 'video-detail', id: v.id })}

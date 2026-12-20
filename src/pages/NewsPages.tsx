@@ -39,11 +39,18 @@ import type { AppRoute, CategoryItem, NewsArticle, TrackedContentViewType } from
 interface NewsPageProps {
   articles: NewsArticle[];
   categories: CategoryItem[];
+  deltaViewCounts?: Record<string, number>;
   loading: boolean;
   onNavigate: (route: AppRoute) => void;
 }
 
-export const NewsPage: React.FC<NewsPageProps> = ({ articles, categories, loading, onNavigate }) => {
+export const NewsPage: React.FC<NewsPageProps> = ({
+  articles,
+  categories,
+  deltaViewCounts = {},
+  loading,
+  onNavigate,
+}) => {
   const { t, formatDate, formatNumber } = useI18n();
   const [selectedCat, setSelectedCat] = useState('');
   const [tab, setTab] = useState<'all' | 'latest' | 'trending'>('all');
@@ -65,7 +72,16 @@ export const NewsPage: React.FC<NewsPageProps> = ({ articles, categories, loadin
   const filtered = useMemo(() => {
     const q = searchText.trim().toLowerCase();
     let list = [...articles];
-    if (tab === 'trending') list = list.filter((a) => a.isTrending || a.viewsCount > 0).sort((a, b) => b.viewsCount - a.viewsCount);
+    if (tab === 'trending') {
+      list = list
+        .filter((a) => a.isTrending || (a.viewsCount || 0) + (deltaViewCounts[`news_${a.id}`] || 0) > 0)
+        .sort(
+          (a, b) =>
+            (b.viewsCount || 0) +
+            (deltaViewCounts[`news_${b.id}`] || 0) -
+            ((a.viewsCount || 0) + (deltaViewCounts[`news_${a.id}`] || 0))
+        );
+    }
     if (selectedCat) list = list.filter((a) => a.category.toLowerCase() === selectedCat.toLowerCase());
     if (q) {
       list = list.filter(
@@ -78,7 +94,7 @@ export const NewsPage: React.FC<NewsPageProps> = ({ articles, categories, loadin
       );
     }
     return list;
-  }, [articles, searchText, selectedCat, tab]);
+  }, [articles, deltaViewCounts, searchText, selectedCat, tab]);
 
   const showHero = Boolean(featured && !selectedCat && !searchText && tab === 'all');
   const gridArticles = showHero && featured ? filtered.filter((a) => a.id !== featured.id) : filtered;
@@ -193,7 +209,7 @@ export const NewsPage: React.FC<NewsPageProps> = ({ articles, categories, loadin
                   {featured.summary}
                 </p>
                 <p className="text-xs text-[#3A5448] dark:text-[#B3B3B3] tabular-nums">
-                  {featured.author} · {featured.readTimeMinutes} {t('detail.readMin')} · {formatNumber(featured.viewsCount)} {t('detail.views')}
+                  {featured.author} · {featured.readTimeMinutes} {t('detail.readMin')} · {formatNumber((featured.viewsCount || 0) + (deltaViewCounts[`news_${featured.id}`] || 0))} {t('detail.views')}
                 </p>
                 <span className="inline-flex items-center gap-2 text-sm font-semibold text-[#FF7A00] pt-1">
                   {t('action.readArticle')}
@@ -239,8 +255,10 @@ interface NewsDetailPageProps {
   allArticles: NewsArticle[];
   likedIds: Set<string>;
   deltaLikeCounts?: Record<string, number>;
+  deltaViewCounts?: Record<string, number>;
   onLikeChanged: (likeKey: string, liked: boolean) => void;
   onDeltaLikeCountChanged?: (countKey: string, totalDeltaLikes: number) => void;
+  onDeltaViewCountChanged?: (countKey: string, totalDeltaViews: number) => void;
   onNavigate: (route: AppRoute) => void;
   onRequireAuth: () => void;
   onNotify: (msg: string) => void;
@@ -253,8 +271,10 @@ export const NewsDetailPage: React.FC<NewsDetailPageProps> = ({
   allArticles,
   likedIds,
   deltaLikeCounts = {},
+  deltaViewCounts = {},
   onLikeChanged,
   onDeltaLikeCountChanged,
+  onDeltaViewCountChanged,
   onNavigate,
   onRequireAuth,
   onNotify,
@@ -390,6 +410,7 @@ export const NewsDetailPage: React.FC<NewsDetailPageProps> = ({
     contentId: article?.id,
     isLoaded: !loading && Boolean(article),
     isPublished: article?.status === 'published',
+    onDeltaViewSynced: onDeltaViewCountChanged,
     onViewSynced: (res) => {
       if (res.viewsCount === undefined) return;
       const nextViews = res.viewsCount;
@@ -604,7 +625,7 @@ export const NewsDetailPage: React.FC<NewsDetailPageProps> = ({
             <span className="font-semibold">{article.author}</span>
             <span className="mx-2 text-[#83A392] dark:text-[#B3B3B3]">·</span>
             <span className="text-xs font-mono tabular-nums text-[#3A5448] dark:text-[#B3B3B3]">
-              {formatNumber(article.viewsCount)} {t('detail.views')} · {formatNumber(displayedArticleLikes)} {t('detail.likes')}
+              {formatNumber((article.viewsCount || 0) + (deltaViewCounts[`news_${article.id}`] || 0))} {t('detail.views')} · {formatNumber(displayedArticleLikes)} {t('detail.likes')}
             </span>
           </div>
           <div className="flex flex-wrap items-center gap-2">

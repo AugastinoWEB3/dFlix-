@@ -314,8 +314,10 @@ interface MovieDetailPageProps {
   watchHistory: WatchHistoryItem[];
   likedIds: Set<string>;
   deltaLikeCounts?: Record<string, number>;
+  deltaViewCounts?: Record<string, number>;
   onLikeChanged: (likeKey: string, liked: boolean) => void;
   onDeltaLikeCountChanged?: (countKey: string, totalDeltaLikes: number) => void;
+  onDeltaViewCountChanged?: (countKey: string, totalDeltaViews: number) => void;
   onToggleList: (item: Omit<MyListItem, 'id' | 'userId' | 'addedAt'>) => void;
   onRefreshHistory: () => void;
   onNavigate: (route: AppRoute) => void;
@@ -333,8 +335,10 @@ export const MovieDetailPage: React.FC<MovieDetailPageProps> = ({
   watchHistory,
   likedIds,
   deltaLikeCounts = {},
+  deltaViewCounts = {},
   onLikeChanged,
   onDeltaLikeCountChanged,
+  onDeltaViewCountChanged,
   onToggleList,
   onRefreshHistory,
   onNavigate,
@@ -382,6 +386,7 @@ export const MovieDetailPage: React.FC<MovieDetailPageProps> = ({
     contentId: movie?.id,
     isLoaded: !loading && Boolean(movie),
     isPublished: movie?.status === 'published',
+    onDeltaViewSynced: onDeltaViewCountChanged,
     onViewSynced: (res) => {
       if (res.viewsCount === undefined) return;
       const nextViews = res.viewsCount;
@@ -409,6 +414,7 @@ export const MovieDetailPage: React.FC<MovieDetailPageProps> = ({
   const inList = myList.some((i) => i.contentType === 'movie' && i.contentId === movieId);
   const isLiked = effectiveLikeOwnerId ? likedIds.has(`${effectiveLikeOwnerId}_movie_${movieId}`) : false;
   const displayedMovieLikes = (movie?.likesCount || 0) + (deltaLikeCounts[`movie_${movieId}`] || 0);
+  const displayedMovieViews = (movie?.viewsCount || 0) + (deltaViewCounts[`movie_${movieId}`] || 0);
 
   const related = useMemo(() => {
     if (!movie) return [];
@@ -581,7 +587,7 @@ export const MovieDetailPage: React.FC<MovieDetailPageProps> = ({
                 </div>
 
                 <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-[#3A5448] dark:text-white/85 font-mono tabular-nums dark:drop-shadow-sm">
-                  <span>{formatNumber(movie.viewsCount)} {t('detail.views')}</span>
+                  <span>{formatNumber(displayedMovieViews)} {t('detail.views')}</span>
                   <span>·</span>
                   <span>{formatNumber(displayedMovieLikes)} {t('detail.likes')}</span>
                   {canResume && historyItem && (
@@ -760,8 +766,10 @@ interface SeriesDetailPageProps {
   watchHistory: WatchHistoryItem[];
   likedIds: Set<string>;
   deltaLikeCounts?: Record<string, number>;
+  deltaViewCounts?: Record<string, number>;
   onLikeChanged: (likeKey: string, liked: boolean) => void;
   onDeltaLikeCountChanged?: (countKey: string, totalDeltaLikes: number) => void;
+  onDeltaViewCountChanged?: (countKey: string, totalDeltaViews: number) => void;
   onToggleList: (item: Omit<MyListItem, 'id' | 'userId' | 'addedAt'>) => void;
   onRefreshHistory: () => void;
   onNavigate: (route: AppRoute) => void;
@@ -781,8 +789,10 @@ export const SeriesDetailPage: React.FC<SeriesDetailPageProps> = ({
   watchHistory,
   likedIds,
   deltaLikeCounts = {},
+  deltaViewCounts = {},
   onLikeChanged,
   onDeltaLikeCountChanged,
+  onDeltaViewCountChanged,
   onToggleList,
   onRefreshHistory,
   onNavigate,
@@ -861,6 +871,7 @@ export const SeriesDetailPage: React.FC<SeriesDetailPageProps> = ({
     contentId: series?.id,
     isLoaded: !loading && Boolean(series),
     isPublished: series?.status === 'published',
+    onDeltaViewSynced: onDeltaViewCountChanged,
     onViewSynced: (res) => {
       if (res.viewsCount === undefined) return;
       const nextViews = res.viewsCount;
@@ -886,6 +897,7 @@ export const SeriesDetailPage: React.FC<SeriesDetailPageProps> = ({
     extra: playingEpisode ? { seriesId, seasonId: playingEpisode.seasonId } : undefined,
     isLoaded: !loading && !loadingEps && Boolean(playingEpisode),
     isPublished: playingEpisode?.status === 'published',
+    onDeltaViewSynced: onDeltaViewCountChanged,
     onViewSynced: (res) => {
       if (res.viewsCount === undefined || !playingEpisode?.id) return;
       const epId = playingEpisode.id;
@@ -1151,7 +1163,7 @@ export const SeriesDetailPage: React.FC<SeriesDetailPageProps> = ({
                       </p>
                       <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs font-mono tabular-nums text-[#3A5448] dark:text-[#B3B3B3]">
                         <span>
-                          {formatNumber(playingEpisode.viewsCount || 0)} {t('detail.views')}
+                          {formatNumber((playingEpisode.viewsCount || 0) + (deltaViewCounts[`episode_${playingEpisode.id}`] || 0))} {t('detail.views')}
                         </span>
                         <span aria-hidden="true">·</span>
                         <span className="inline-flex items-center gap-1.5">
@@ -1230,7 +1242,7 @@ export const SeriesDetailPage: React.FC<SeriesDetailPageProps> = ({
                   </button>
                 </div>
                 <p className="text-xs text-[#3A5448] dark:text-white/85 font-mono tabular-nums dark:drop-shadow-sm">
-                  {formatNumber(series.viewsCount)} {t('detail.views')} · {formatNumber(displayedSeriesLikes)} {t('detail.likes')} · {series.language || 'English'}
+                  {formatNumber((series.viewsCount || 0) + (deltaViewCounts[`series_${seriesId}`] || 0))} {t('detail.views')} · {formatNumber(displayedSeriesLikes)} {t('detail.likes')} · {series.language || 'English'}
                 </p>
 
                 <div className="pt-2 flex flex-wrap items-center gap-3">
@@ -1460,7 +1472,7 @@ export const SeriesDetailPage: React.FC<SeriesDetailPageProps> = ({
                       <ExpandableEpisodeDescription description={ep.description} />
                       <div className="mt-2.5 flex flex-wrap items-center gap-3 text-xs font-mono tabular-nums text-[#3A5448] dark:text-[#B3B3B3]">
                         <span>
-                          {formatNumber(ep.viewsCount || 0)} {t('detail.views')}
+                          {formatNumber((ep.viewsCount || 0) + (deltaViewCounts[`episode_${ep.id}`] || 0))} {t('detail.views')}
                         </span>
                         <span aria-hidden="true">·</span>
                         <button
@@ -1575,8 +1587,10 @@ interface VideoDetailPageProps {
   watchHistory: WatchHistoryItem[];
   likedIds: Set<string>;
   deltaLikeCounts?: Record<string, number>;
+  deltaViewCounts?: Record<string, number>;
   onLikeChanged: (likeKey: string, liked: boolean) => void;
   onDeltaLikeCountChanged?: (countKey: string, totalDeltaLikes: number) => void;
+  onDeltaViewCountChanged?: (countKey: string, totalDeltaViews: number) => void;
   onToggleList: (item: Omit<MyListItem, 'id' | 'userId' | 'addedAt'>) => void;
   onRefreshHistory: () => void;
   onNavigate: (route: AppRoute) => void;
@@ -1594,8 +1608,10 @@ export const VideoDetailPage: React.FC<VideoDetailPageProps> = ({
   watchHistory,
   likedIds,
   deltaLikeCounts = {},
+  deltaViewCounts = {},
   onLikeChanged,
   onDeltaLikeCountChanged,
+  onDeltaViewCountChanged,
   onToggleList,
   onRefreshHistory,
   onNavigate,
@@ -1638,6 +1654,7 @@ export const VideoDetailPage: React.FC<VideoDetailPageProps> = ({
     contentId: video?.id,
     isLoaded: !loading && Boolean(video),
     isPublished: video?.status === 'published',
+    onDeltaViewSynced: onDeltaViewCountChanged,
     onViewSynced: (res) => {
       if (res.viewsCount === undefined) return;
       const nextViews = res.viewsCount;
@@ -1750,7 +1767,7 @@ export const VideoDetailPage: React.FC<VideoDetailPageProps> = ({
 
             <div className="flex flex-wrap items-center justify-between gap-4 pb-5 border-b border-[#DDE4E0] dark:border-[#2A2A2A]/70">
               <div className="flex items-center gap-3 text-xs font-mono tabular-nums text-[#3A5448] dark:text-[#B3B3B3]">
-                <span>{formatNumber(video.viewsCount)} {t('detail.views')}</span>
+                <span>{formatNumber((video.viewsCount || 0) + (deltaViewCounts[`video_${video.id}`] || 0))} {t('detail.views')}</span>
                 <span>·</span>
                 <span>{formatNumber(displayedVideoLikes)} {t('detail.likes')}</span>
                 {video.duration && (
@@ -1865,7 +1882,7 @@ export const VideoDetailPage: React.FC<VideoDetailPageProps> = ({
                 subtitle={v.creatorName}
                 imageUrl={v.thumbnailUrl}
                 duration={v.duration}
-                meta={[v.category, `${formatNumber(v.viewsCount)} ${t('detail.views')}`]}
+                meta={[v.category, `${formatNumber((v.viewsCount || 0) + (deltaViewCounts[`video_${v.id}`] || 0))} ${t('detail.views')}`]}
                 onOpen={() => onNavigate({ page: 'video-detail', id: v.id })}
               />
             ))}

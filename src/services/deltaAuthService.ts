@@ -907,11 +907,23 @@ export async function recordDeltaPageView(sessionToken: string): Promise<void> {
   }).catch(() => undefined);
 }
 
+export async function fetchDeltaViewCounts(): Promise<Record<string, number>> {
+  const apiBase = resolveBackendApiBaseUrl();
+  try {
+    const response = await fetch(`${apiBase}/api/delta/views/counts`);
+    if (!response.ok) return {};
+    const payload = (await response.json()) as { counts?: Record<string, number> };
+    return payload.counts && typeof payload.counts === 'object' ? payload.counts : {};
+  } catch {
+    return {};
+  }
+}
+
 export async function recordDeltaContentView(
   sessionToken: string,
   contentType: TrackedContentViewType,
   contentId: string
-): Promise<{ recorded: boolean; alreadyViewed: boolean }> {
+): Promise<{ recorded: boolean; alreadyViewed: boolean; totalDeltaViews?: number }> {
   if (!sessionToken) return { recorded: false, alreadyViewed: false };
   const apiBase = resolveBackendApiBaseUrl();
   try {
@@ -927,10 +939,14 @@ export async function recordDeltaContentView(
     const payload = (await response.json().catch(() => ({}))) as {
       recorded?: boolean;
       alreadyViewed?: boolean;
+      totalDeltaViews?: number;
     };
     return {
       recorded: Boolean(payload.recorded),
       alreadyViewed: Boolean(payload.alreadyViewed),
+      ...(typeof payload.totalDeltaViews === 'number' && Number.isFinite(payload.totalDeltaViews)
+        ? { totalDeltaViews: Math.max(0, Math.floor(payload.totalDeltaViews)) }
+        : {}),
     };
   } catch {
     return { recorded: false, alreadyViewed: false };

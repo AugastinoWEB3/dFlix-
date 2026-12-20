@@ -11,6 +11,7 @@ interface UseUniqueContentViewOptions {
   isLoaded: boolean;
   isPublished: boolean;
   onViewSynced?: (result: RecordContentViewResult) => void;
+  onDeltaViewSynced?: (countKey: string, totalDeltaViews: number) => void;
 }
 
 const CONTINUOUS_VISIBLE_MS = 1000;
@@ -28,6 +29,7 @@ export function useUniqueContentView({
   isLoaded,
   isPublished,
   onViewSynced,
+  onDeltaViewSynced,
 }: UseUniqueContentViewOptions): void {
   const { user, authReady, isDeltaVerifiedFirebase, isDeltaEnv, deltaUser, deltaSessionToken } = useAuth();
   const uid = user?.uid;
@@ -45,6 +47,8 @@ export function useUniqueContentView({
 
   const onViewSyncedRef = useRef(onViewSynced);
   onViewSyncedRef.current = onViewSynced;
+  const onDeltaViewSyncedRef = useRef(onDeltaViewSynced);
+  onDeltaViewSyncedRef.current = onDeltaViewSynced;
 
   const syncedKeyRef = useRef<string | null>(null);
 
@@ -99,6 +103,9 @@ export function useUniqueContentView({
             if (cancelled) return;
             if (res.recorded || res.alreadyViewed) {
               syncedKeyRef.current = attemptKey;
+            }
+            if (typeof res.totalDeltaViews === 'number') {
+              onDeltaViewSyncedRef.current?.(`${contentType}_${contentId}`, res.totalDeltaViews);
             }
           });
         }

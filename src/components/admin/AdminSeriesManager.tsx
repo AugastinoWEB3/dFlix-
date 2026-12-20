@@ -43,6 +43,9 @@ interface AdminSeriesManagerProps {
   seriesList: Series[];
   categories: CategoryItem[];
   genres: GenreItem[];
+  canQueryAdminFirestore?: boolean;
+  deltaViewCounts?: Record<string, number>;
+  deltaLikeCounts?: Record<string, number>;
   onRefresh: () => Promise<void>;
   onNavigate: (route: AppRoute) => void;
   onNotify: (msg: string) => void;
@@ -54,6 +57,9 @@ export const AdminSeriesManager: React.FC<AdminSeriesManagerProps> = ({
   seriesList,
   categories,
   genres,
+  canQueryAdminFirestore = true,
+  deltaViewCounts = {},
+  deltaLikeCounts = {},
   onRefresh,
   onNavigate,
   onNotify,
@@ -66,10 +72,12 @@ export const AdminSeriesManager: React.FC<AdminSeriesManagerProps> = ({
   const [selectedSeries, setSelectedSeries] = useState<Series | null>(null);
   const [seasons, setSeasons] = useState<Season[]>([]);
   const [loadingSeasons, setLoadingSeasons] = useState(false);
+  const [seasonsError, setSeasonsError] = useState(false);
 
   const [selectedSeason, setSelectedSeason] = useState<Season | null>(null);
   const [episodes, setEpisodes] = useState<Episode[]>([]);
   const [loadingEpisodes, setLoadingEpisodes] = useState(false);
+  const [episodesError, setEpisodesError] = useState(false);
 
   // Modals
   const [seriesModal, setSeriesModal] = useState<{ open: boolean; editing: Series | null }>({ open: false, editing: null });
@@ -130,36 +138,73 @@ export const AdminSeriesManager: React.FC<AdminSeriesManagerProps> = ({
   useEffect(() => {
     if (selectedSeries) {
       const fresh = seriesList.find((s) => s.id === selectedSeries.id);
-      if (fresh) setSelectedSeries(fresh);
+      if (fresh && fresh !== selectedSeries) setSelectedSeries(fresh);
     }
   }, [seriesList, selectedSeries]);
 
-  const loadSeasons = useCallback(async (seriesId: string) => {
-    setLoadingSeasons(true);
-    try {
-      const list = await fetchSeasons(seriesId, true);
-      setSeasons(list);
-      return list;
-    } finally {
-      setLoadingSeasons(false);
-    }
-  }, []);
+  const loadSeasons = useCallback(
+    async (seriesId: string): Promise<Season[]> => {
+      setLoadingSeasons(true);
+      setSeasonsError(false);
+      try {
+        let list: Season[];
+        try {
+          list = await fetchSeasons(seriesId, canQueryAdminFirestore);
+        } catch (err) {
+          if (canQueryAdminFirestore) {
+            list = await fetchSeasons(seriesId, false);
+          } else {
+            throw err;
+          }
+        }
+        setSeasons(list);
+        return list;
+      } catch {
+        setSeasons([]);
+        setSeasonsError(true);
+        return [];
+      } finally {
+        setLoadingSeasons(false);
+      }
+    },
+    [canQueryAdminFirestore]
+  );
 
-  const loadEpisodes = useCallback(async (seriesId: string, seasonId: string) => {
-    setLoadingEpisodes(true);
-    try {
-      const list = await fetchEpisodes(seriesId, seasonId, true);
-      setEpisodes(list);
-      return list;
-    } finally {
-      setLoadingEpisodes(false);
-    }
-  }, []);
+  const loadEpisodes = useCallback(
+    async (seriesId: string, seasonId: string): Promise<Episode[]> => {
+      setLoadingEpisodes(true);
+      setEpisodesError(false);
+      try {
+        let list: Episode[];
+        try {
+          list = await fetchEpisodes(seriesId, seasonId, canQueryAdminFirestore);
+        } catch (err) {
+          if (canQueryAdminFirestore) {
+            list = await fetchEpisodes(seriesId, seasonId, false);
+          } else {
+            throw err;
+          }
+        }
+        setEpisodes(list);
+        return list;
+      } catch {
+        setEpisodes([]);
+        setEpisodesError(true);
+        return [];
+      } finally {
+        setLoadingEpisodes(false);
+      }
+    },
+    [canQueryAdminFirestore]
+  );
 
   const openSeriesHierarchy = async (item: Series) => {
     setSelectedSeries(item);
     setSelectedSeason(null);
+    setSeasons([]);
     setEpisodes([]);
+    setSeasonsError(false);
+    setEpisodesError(false);
     const list = await loadSeasons(item.id);
     if (list.length > 0) {
       setSelectedSeason(list[0]);
@@ -604,6 +649,15 @@ export const AdminSeriesManager: React.FC<AdminSeriesManagerProps> = ({
             </div>
           </div>
 
+          {!canQueryAdminFirestore && (
+            <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-xs text-amber-900 dark:text-amber-200 flex items-start gap-2.5">
+              <ShieldCheck className="w-4 h-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+              <p className="leading-relaxed">
+                Showing published Seasons and Episodes from Firestore. Viewing drafts or saving changes inside the Delta Mini App requires Firebase Admin custom-token authentication (configure <span className="font-mono">FIREBASE_SERVICE_ACCOUNT_JSON</span> on the backend server).
+              </p>
+            </div>
+          )}
+
           <div className="grid lg:grid-cols-12 gap-5">
             {/* Seasons Column */}
             <div className="lg:col-span-4 rounded-xl border border-[#DDE4E0] dark:border-[#2A2A2A] bg-[#FFFFFF] dark:bg-[#181818] overflow-hidden self-start">
@@ -623,6 +677,26 @@ export const AdminSeriesManager: React.FC<AdminSeriesManagerProps> = ({
 
               {loadingSeasons ? (
                 <div className="p-6 text-center text-xs text-[#3A5448] dark:text-[#B3B3B3]">Loading seasons...</div>
+              ) : seasonsError ? (
+                <div className="p-6 text-center space-y-3">
+                  <p className="text-xs text-red-600 dark:text-red-400">
+                    Unable to load seasons from Firestore right now.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void loadSeasons(selectedSeries.id).then((list) => {
+                        if (list.length > 0) {
+                          setSelectedSeason(list[0]);
+                          void loadEpisodes(selectedSeries.id, list[0].id);
+                        }
+                      });
+                    }}
+                    className="px-3.5 py-1.5 rounded-lg bg-[#FF7A00] text-white text-xs font-semibold"
+                  >
+                    Retry
+                  </button>
+                </div>
               ) : seasons.length === 0 ? (
                 <div className="p-6 text-center space-y-3">
                   <p className="text-xs text-[#3A5448] dark:text-[#B3B3B3]">No seasons yet.</p>
@@ -753,6 +827,19 @@ export const AdminSeriesManager: React.FC<AdminSeriesManagerProps> = ({
                 </div>
               ) : loadingEpisodes ? (
                 <div className="p-10 text-center text-xs text-[#3A5448] dark:text-[#B3B3B3]">Loading episodes...</div>
+              ) : episodesError ? (
+                <div className="p-10 text-center space-y-3">
+                  <p className="text-xs text-red-600 dark:text-red-400">
+                    Unable to load episodes from Firestore right now.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => void loadEpisodes(selectedSeries.id, selectedSeason.id)}
+                    className="px-4 py-2 rounded-lg bg-[#FF7A00] text-white text-xs font-semibold"
+                  >
+                    Retry
+                  </button>
+                </div>
               ) : episodes.length === 0 ? (
                 <div className="p-10 text-center space-y-3">
                   <p className="text-xs text-[#3A5448] dark:text-[#B3B3B3]">
@@ -783,9 +870,9 @@ export const AdminSeriesManager: React.FC<AdminSeriesManagerProps> = ({
                           <span>·</span>
                           <span className={`font-semibold ${statusColor(ep.status)}`}>{ep.status}</span>
                           <span>·</span>
-                          <span>{formatCompactNumber(ep.viewsCount)} views</span>
+                          <span>{formatCompactNumber((ep.viewsCount || 0) + (deltaViewCounts[`episode_${ep.id}`] || 0))} views</span>
                           <span>·</span>
-                          <span>{formatCompactNumber(ep.likesCount || 0)} likes</span>
+                          <span>{formatCompactNumber((ep.likesCount || 0) + (deltaLikeCounts[`episode_${ep.id}`] || 0))} likes</span>
                         </div>
                         <p className="font-semibold text-sm truncate mt-0.5">{ep.title}</p>
                         <p className="text-xs text-[#3A5448] dark:text-[#B3B3B3] line-clamp-1 mt-0.5">

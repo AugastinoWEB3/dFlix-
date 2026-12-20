@@ -80,6 +80,7 @@ import { seedStarterCatalog } from '../services/seedService';
 import {
   fetchDeltaAnalyticsForAdmin,
   fetchDeltaCloudLikeCounts,
+  fetchDeltaViewCounts,
 } from '../services/deltaAuthService';
 import {
   estimateReadTime,
@@ -175,6 +176,8 @@ export const AdminPage: React.FC<AdminPageProps> = ({
   const [admins, setAdmins] = useState<AdminRecord[]>([]);
   const [vipPlans, setVipPlans] = useState<VipPlan[]>([]);
   const [config, setConfig] = useState<SystemConfig | null>(null);
+  const [deltaLikeCounts, setDeltaLikeCounts] = useState<Record<string, number>>({});
+  const [deltaViewCounts, setDeltaViewCounts] = useState<Record<string, number>>({});
 
   // Table search/filter/pagination
   const [searchText, setSearchText] = useState('');
@@ -275,6 +278,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({
         vp,
         cf,
         deltaCounts,
+        deltaViews,
       ] = await Promise.all([
         fetchMovies(canQueryProtectedFirestore).catch(() => []),
         fetchSeriesList(canQueryProtectedFirestore).catch(() => []),
@@ -292,13 +296,46 @@ export const AdminPage: React.FC<AdminPageProps> = ({
         fetchVipPlans(canQueryProtectedFirestore).catch(() => []),
         fetchSystemConfig().catch(() => null),
         fetchDeltaCloudLikeCounts().catch(() => ({} as Record<string, number>)),
+        fetchDeltaViewCounts().catch(() => ({} as Record<string, number>)),
       ]);
-      setMovies(mv.map((m) => ({ ...m, likesCount: (m.likesCount || 0) + (deltaCounts[`movie_${m.id}`] || 0) })));
-      setSeriesList(sr.map((s) => ({ ...s, likesCount: (s.likesCount || 0) + (deltaCounts[`series_${s.id}`] || 0) })));
+      setDeltaLikeCounts(deltaCounts);
+      setDeltaViewCounts(deltaViews);
+      setMovies(
+        mv.map((m) => ({
+          ...m,
+          viewsCount: (m.viewsCount || 0) + (deltaViews[`movie_${m.id}`] || 0),
+          likesCount: (m.likesCount || 0) + (deltaCounts[`movie_${m.id}`] || 0),
+        }))
+      );
+      setSeriesList(
+        sr.map((s) => ({
+          ...s,
+          viewsCount: (s.viewsCount || 0) + (deltaViews[`series_${s.id}`] || 0),
+          likesCount: (s.likesCount || 0) + (deltaCounts[`series_${s.id}`] || 0),
+        }))
+      );
       setSeasons(sn);
-      setEpisodes(ep.map((e) => ({ ...e, likesCount: (e.likesCount || 0) + (deltaCounts[`episode_${e.id}`] || 0) })));
-      setVideos(vd.map((v) => ({ ...v, likesCount: (v.likesCount || 0) + (deltaCounts[`video_${v.id}`] || 0) })));
-      setNews(nw.map((n) => ({ ...n, likesCount: (n.likesCount || 0) + (deltaCounts[`news_${n.id}`] || 0) })));
+      setEpisodes(
+        ep.map((e) => ({
+          ...e,
+          viewsCount: (e.viewsCount || 0) + (deltaViews[`episode_${e.id}`] || 0),
+          likesCount: (e.likesCount || 0) + (deltaCounts[`episode_${e.id}`] || 0),
+        }))
+      );
+      setVideos(
+        vd.map((v) => ({
+          ...v,
+          viewsCount: (v.viewsCount || 0) + (deltaViews[`video_${v.id}`] || 0),
+          likesCount: (v.likesCount || 0) + (deltaCounts[`video_${v.id}`] || 0),
+        }))
+      );
+      setNews(
+        nw.map((n) => ({
+          ...n,
+          viewsCount: (n.viewsCount || 0) + (deltaViews[`news_${n.id}`] || 0),
+          likesCount: (n.likesCount || 0) + (deltaCounts[`news_${n.id}`] || 0),
+        }))
+      );
       setBanners(hb);
       setCategories(ct);
       setGenres(gn);
@@ -1304,6 +1341,9 @@ export const AdminPage: React.FC<AdminPageProps> = ({
               seriesList={seriesList}
               categories={categories}
               genres={genres}
+              canQueryAdminFirestore={canQueryAdminFirestore}
+              deltaViewCounts={deltaViewCounts}
+              deltaLikeCounts={deltaLikeCounts}
               onRefresh={syncAll}
               onNavigate={onNavigate}
               onNotify={onNotify}

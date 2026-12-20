@@ -444,7 +444,12 @@ function extractRoleNames(roles: Array<[DeltaRoleVariant, bigint]>): string[] {
   return names;
 }
 
-const DELTA_RECORDS_FILE = (process.env.DELTA_RECORDS_FILE || '').trim();
+const DEFAULT_DELTA_DATA_DIR = path.resolve(process.cwd(), '.dflix-data');
+const HAS_EXPLICIT_DELTA_RECORDS_FILE = Boolean((process.env.DELTA_RECORDS_FILE || '').trim());
+const DELTA_RECORDS_FILE = (
+  (process.env.DELTA_RECORDS_FILE || '').trim() ||
+  path.join(DEFAULT_DELTA_DATA_DIR, 'delta-records.json')
+);
 const deltaRecordsByDid = new Map<string, DeltaAuthRecord>();
 
 function loadDeltaRecordsFromDisk(): void {
@@ -502,10 +507,16 @@ function saveDeltaRecordsToDisk(): void {
 
 loadDeltaRecordsFromDisk();
 
+const HAS_EXPLICIT_DELTA_INTERACTIONS_FILE = Boolean((process.env.DELTA_INTERACTIONS_FILE || '').trim());
 const DELTA_INTERACTIONS_FILE = (
-  process.env.DELTA_INTERACTIONS_FILE ||
-  (DELTA_RECORDS_FILE ? path.join(path.dirname(DELTA_RECORDS_FILE), 'delta-interactions.json') : '')
-).trim();
+  (process.env.DELTA_INTERACTIONS_FILE || '').trim() ||
+  path.join(path.dirname(DELTA_RECORDS_FILE), 'delta-interactions.json')
+);
+if (!HAS_EXPLICIT_DELTA_RECORDS_FILE && !HAS_EXPLICIT_DELTA_INTERACTIONS_FILE) {
+  console.log(
+    `[dFlix+] Using default Delta storage at ${DELTA_INTERACTIONS_FILE}. For durable Render redeploys, set DELTA_RECORDS_FILE / DELTA_INTERACTIONS_FILE on a Persistent Disk.`
+  );
+}
 
 const deltaCommentsById = new Map<string, DeltaCloudComment>();
 const deltaLikesByKey = new Map<string, DeltaCloudLike>();
@@ -568,6 +579,7 @@ interface DeltaContentViewRecord {
 const deltaMyListByDid = new Map<string, Map<string, DeltaMyListRecord>>();
 const deltaAnalyticsSessionsById = new Map<string, DeltaAnalyticsSessionRecord>();
 const deltaContentViewsByKey = new Map<string, DeltaContentViewRecord>();
+const deltaViewTotalsByKey = new Map<string, number>();
 const deltaSearchLogs: DeltaAnalyticsSearchLogRecord[] = [];
 
 const VALID_MYLIST_CONTENT_TYPES = new Set<DeltaMyListContentType>(['movie', 'series', 'video']);
@@ -579,7 +591,7 @@ const VALID_DEVICE_CATEGORIES = new Set<'desktop' | 'mobile' | 'tablet'>([
 const MAX_MYLIST_ITEMS_PER_DID = 200;
 const MAX_ANALYTICS_SESSIONS = 2000;
 const MAX_ANALYTICS_SEARCH_LOGS = 500;
-const MAX_CONTENT_VIEW_RECORDS = 5000;
+const MAX_CONTENT_VIEW_RECORDS = 50000;
 
 const VALID_COMMENT_CONTENT_TYPES = new Set<DeltaCommentContentType>([
   'movie',
@@ -751,6 +763,7 @@ function loadDeltaInteractionsFromDisk(): void {
       myList?: unknown;
       analyticsSessions?: unknown;
       contentViews?: unknown;
+      viewTotals?: unknown;
       searchLogs?: unknown;
     };
     if (Array.isArray(parsed.comments)) {
@@ -954,6 +967,23 @@ function loadDeltaInteractionsFromDisk(): void {
         deltaSearchLogs.splice(0, deltaSearchLogs.length - MAX_ANALYTICS_SEARCH_LOGS);
       }
     }
+    if (parsed.viewTotals && typeof parsed.viewTotals === 'object' && !Array.isArray(parsed.viewTotals)) {
+      for (const [key, val] of Object.entries(parsed.viewTotals as Record<string, unknown>)) {
+        if (typeof val === 'number' && Number.isFinite(val) && val > 0 && /^[a-z]+_[a-zA-Z0-9_-]{1,128}$/.test(key)) {
+          deltaViewTotalsByKey.set(key, Math.floor(val));
+        }
+      }
+    }
+    // Reconcile durable view totals directly against individual verified DID view records
+    const recomputedViewTotals = new Map<string, number>();
+    for (const view of deltaContentViewsByKey.values()) {
+      const k = `${view.contentType}_${view.contentId}`;
+      recomputedViewTotals.set(k, (recomputedViewTotals.get(k) || 0) + 1);
+    }
+    for (const [k, cnt] of recomputedViewTotals.entries()) {
+      const prev = deltaViewTotalsByKey.get(k) || 0;
+      if (cnt > prev) deltaViewTotalsByKey.set(k, cnt);
+    }
   } catch (err) {
     console.error('Failed to load Delta interactions:', err instanceof Error ? err.message : String(err));
   }
@@ -983,6 +1013,7 @@ function saveDeltaInteractionsToDisk(): void {
           myList: allMyList,
           analyticsSessions: Array.from(deltaAnalyticsSessionsById.values()),
           contentViews: Array.from(deltaContentViewsByKey.values()),
+          viewTotals: Object.fromEntries(deltaViewTotalsByKey.entries()),
           searchLogs: deltaSearchLogs,
         },
         null,
@@ -2189,6 +2220,34 @@ function handleDeltaAnalyticsPageView(req: Request, res: Response): void {
   res.json({ ok: true, pageViews: analyticsSession.pageViews });
 }
 
+function computeDeltaViewCountsMap(): Record<string, number> {
+  const recomputed: Record<string, number> = {};
+  for (const view of deltaContentViewsByKey.values()) {
+    const k = `${view.contentType}_${view.contentId}`;
+    recomputed[k] = (recomputed[k] || 0) + 1;
+  }
+  const merged: Record<string, number> = { ...recomputed };
+  for (const [k, persisted] of deltaViewTotalsByKey.entries()) {
+    merged[k] = Math.max(merged[k] || 0, persisted);
+  }
+  return merged;
+}
+
+function getDeltaViewCountForItem(contentType: DeltaCommentContentType, contentId: string): number {
+  const bucketKey = `${contentType}_${contentId}`;
+  let recordCount = 0;
+  for (const view of deltaContentViewsByKey.values()) {
+    if (view.contentType === contentType && view.contentId === contentId) {
+      recordCount += 1;
+    }
+  }
+  return Math.max(recordCount, deltaViewTotalsByKey.get(bucketKey) || 0);
+}
+
+function handleGetDeltaViewCounts(_req: Request, res: Response): void {
+  res.json({ counts: computeDeltaViewCountsMap() });
+}
+
 function handleDeltaAnalyticsContentView(req: Request, res: Response): void {
   const token = extractBearerToken(req);
   const session = token ? verifyDeltaSession(token) : null;
@@ -2206,7 +2265,11 @@ function handleDeltaAnalyticsContentView(req: Request, res: Response): void {
   const typedType = contentType as DeltaCommentContentType;
   const key = `delta_${session.did}_${typedType}_${contentId}`;
   if (deltaContentViewsByKey.has(key)) {
-    res.json({ recorded: false, alreadyViewed: true });
+    res.json({
+      recorded: false,
+      alreadyViewed: true,
+      totalDeltaViews: getDeltaViewCountForItem(typedType, contentId),
+    });
     return;
   }
   const nowIso = new Date().toISOString();
@@ -2218,6 +2281,9 @@ function handleDeltaAnalyticsContentView(req: Request, res: Response): void {
     contentType: typedType,
     createdAtIso: nowIso,
   });
+  const bucketKey = `${typedType}_${contentId}`;
+  const updatedTotal = getDeltaViewCountForItem(typedType, contentId);
+  deltaViewTotalsByKey.set(bucketKey, Math.max(updatedTotal, (deltaViewTotalsByKey.get(bucketKey) || 0) + 1));
   if (deltaContentViewsByKey.size > MAX_CONTENT_VIEW_RECORDS) {
     const oldestKey = Array.from(deltaContentViewsByKey.entries()).sort((a, b) =>
       a[1].createdAtIso.localeCompare(b[1].createdAtIso)
@@ -2228,7 +2294,11 @@ function handleDeltaAnalyticsContentView(req: Request, res: Response): void {
   analyticsSession.contentViews = Math.min(100000, analyticsSession.contentViews + 1);
   analyticsSession.updatedAtIso = nowIso;
   saveDeltaInteractionsToDisk();
-  res.json({ recorded: true, alreadyViewed: false });
+  res.json({
+    recorded: true,
+    alreadyViewed: false,
+    totalDeltaViews: deltaViewTotalsByKey.get(bucketKey) || updatedTotal,
+  });
 }
 
 function handleDeltaAnalyticsWatch(req: Request, res: Response): void {
@@ -2324,11 +2394,7 @@ async function handleAdminDeltaAnalytics(req: Request, res: Response): Promise<v
     }))
     .sort((a, b) => b.lastAuthenticatedAt.localeCompare(a.lastAuthenticatedAt));
 
-  const viewCountsByKey: Record<string, number> = {};
-  for (const view of deltaContentViewsByKey.values()) {
-    const k = `${view.contentType}_${view.contentId}`;
-    viewCountsByKey[k] = (viewCountsByKey[k] || 0) + 1;
-  }
+  const viewCountsByKey = computeDeltaViewCountsMap();
 
   const sessions = Array.from(deltaAnalyticsSessionsById.values()).sort((a, b) =>
     b.updatedAtIso.localeCompare(a.updatedAtIso)
@@ -3055,6 +3121,10 @@ async function startServer(): Promise<void> {
 
   app.get('/api/delta/likes/counts', (req, res) => {
     handleGetDeltaLikeCounts(req, res);
+  });
+
+  app.get('/api/delta/views/counts', (req, res) => {
+    handleGetDeltaViewCounts(req, res);
   });
 
   app.post('/api/delta/likes/toggle', (req, res) => {

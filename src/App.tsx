@@ -56,6 +56,7 @@ import {
   fetchDeltaCloudLikedKeys,
   fetchDeltaMyList,
   fetchDeltaNotificationState,
+  fetchDeltaViewCounts,
   markDeltaNotificationsRead,
   recordDeltaPageView,
   removeDeltaMyListItem,
@@ -231,6 +232,7 @@ const AppShell: React.FC = () => {
   const [watchHistory, setWatchHistory] = useState<WatchHistoryItem[]>([]);
   const [likedIds, setLikedIds] = useState<Set<string>>(new Set());
   const [deltaLikeCounts, setDeltaLikeCounts] = useState<Record<string, number>>({});
+  const [deltaViewCounts, setDeltaViewCounts] = useState<Record<string, number>>({});
   const [readNotificationIds, setReadNotificationIds] = useState<Set<string>>(new Set());
   const [deletedNotificationIds, setDeletedNotificationIds] = useState<Set<string>>(new Set());
 
@@ -353,6 +355,11 @@ const AppShell: React.FC = () => {
       void fetchDeltaCloudLikeCounts()
         .then((counts) => {
           if (!cancelled) setDeltaLikeCounts(counts);
+        })
+        .catch(() => undefined);
+      void fetchDeltaViewCounts()
+        .then((counts) => {
+          if (!cancelled) setDeltaViewCounts(counts);
         })
         .catch(() => undefined);
 
@@ -513,6 +520,9 @@ const AppShell: React.FC = () => {
       setVipPlans(vp);
       void fetchDeltaCloudLikeCounts()
         .then((counts) => setDeltaLikeCounts(counts))
+        .catch(() => undefined);
+      void fetchDeltaViewCounts()
+        .then((counts) => setDeltaViewCounts(counts))
         .catch(() => undefined);
     } finally {
       setCatalogLoading(false);
@@ -778,6 +788,13 @@ const AppShell: React.FC = () => {
     setDeltaLikeCounts((prev) => ({
       ...prev,
       [countKey]: Math.max(0, totalDeltaLikes),
+    }));
+  }, []);
+
+  const handleDeltaViewCountChanged = useCallback((countKey: string, totalDeltaViews: number) => {
+    setDeltaViewCounts((prev) => ({
+      ...prev,
+      [countKey]: Math.max(0, totalDeltaViews),
     }));
   }, []);
 
@@ -1091,6 +1108,8 @@ const AppShell: React.FC = () => {
             news={news}
             watchHistory={watchHistory}
             myList={myList}
+            deltaViewCounts={deltaViewCounts}
+            deltaLikeCounts={deltaLikeCounts}
             loading={catalogLoading}
             seeding={seeding}
             onSeedCatalog={() => void handleSeedFromHome()}
@@ -1106,6 +1125,8 @@ const AppShell: React.FC = () => {
             categories={categories}
             genres={genres}
             myList={myList}
+            deltaViewCounts={deltaViewCounts}
+            deltaLikeCounts={deltaLikeCounts}
             loading={catalogLoading}
             onToggleList={(item) => void handleToggleList(item)}
             onNavigate={navigate}
@@ -1122,8 +1143,10 @@ const AppShell: React.FC = () => {
             watchHistory={watchHistory}
             likedIds={likedIds}
             deltaLikeCounts={deltaLikeCounts}
+            deltaViewCounts={deltaViewCounts}
             onLikeChanged={handleLikeChanged}
             onDeltaLikeCountChanged={handleDeltaLikeCountChanged}
+            onDeltaViewCountChanged={handleDeltaViewCountChanged}
             onToggleList={(item) => void handleToggleList(item)}
             onRefreshHistory={() => void refreshHistory()}
             onNavigate={navigate}
@@ -1156,8 +1179,10 @@ const AppShell: React.FC = () => {
             watchHistory={watchHistory}
             likedIds={likedIds}
             deltaLikeCounts={deltaLikeCounts}
+            deltaViewCounts={deltaViewCounts}
             onLikeChanged={handleLikeChanged}
             onDeltaLikeCountChanged={handleDeltaLikeCountChanged}
+            onDeltaViewCountChanged={handleDeltaViewCountChanged}
             onToggleList={(item) => void handleToggleList(item)}
             onRefreshHistory={() => void refreshHistory()}
             onNavigate={navigate}
@@ -1171,6 +1196,8 @@ const AppShell: React.FC = () => {
           <VideosPage
             videos={videos}
             categories={categories}
+            deltaViewCounts={deltaViewCounts}
+            deltaLikeCounts={deltaLikeCounts}
             loading={catalogLoading}
             onNavigate={navigate}
           />
@@ -1186,8 +1213,10 @@ const AppShell: React.FC = () => {
             watchHistory={watchHistory}
             likedIds={likedIds}
             deltaLikeCounts={deltaLikeCounts}
+            deltaViewCounts={deltaViewCounts}
             onLikeChanged={handleLikeChanged}
             onDeltaLikeCountChanged={handleDeltaLikeCountChanged}
+            onDeltaViewCountChanged={handleDeltaViewCountChanged}
             onToggleList={(item) => void handleToggleList(item)}
             onRefreshHistory={() => void refreshHistory()}
             onNavigate={navigate}
@@ -1201,6 +1230,7 @@ const AppShell: React.FC = () => {
           <NewsPage
             articles={news}
             categories={categories}
+            deltaViewCounts={deltaViewCounts}
             loading={catalogLoading}
             onNavigate={navigate}
           />
@@ -1213,8 +1243,10 @@ const AppShell: React.FC = () => {
             allArticles={news}
             likedIds={likedIds}
             deltaLikeCounts={deltaLikeCounts}
+            deltaViewCounts={deltaViewCounts}
             onLikeChanged={handleLikeChanged}
             onDeltaLikeCountChanged={handleDeltaLikeCountChanged}
+            onDeltaViewCountChanged={handleDeltaViewCountChanged}
             onNavigate={navigate}
             onRequireAuth={() => setAuthModalOpen(true)}
             onNotify={notify}

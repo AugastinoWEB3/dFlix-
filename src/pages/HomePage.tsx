@@ -23,6 +23,8 @@ interface HomePageProps {
   news: NewsArticle[];
   watchHistory: WatchHistoryItem[];
   myList: MyListItem[];
+  deltaViewCounts?: Record<string, number>;
+  deltaLikeCounts?: Record<string, number>;
   loading: boolean;
   seeding: boolean;
   onSeedCatalog: () => void;
@@ -100,6 +102,8 @@ export const HomePage: React.FC<HomePageProps> = ({
   news,
   watchHistory,
   myList,
+  deltaViewCounts = {},
+  deltaLikeCounts = {},
   loading,
   seeding,
   onSeedCatalog,
@@ -118,25 +122,41 @@ export const HomePage: React.FC<HomePageProps> = ({
   );
 
   const trendingItems = useMemo(() => {
-    const tMovies = movies.filter((m) => m.isTrending).map((m) => ({ kind: 'movie' as const, item: m, score: m.viewsCount + m.likesCount * 2 }));
-    const tSeries = series.filter((s) => s.isTrending).map((s) => ({ kind: 'series' as const, item: s, score: s.viewsCount + s.likesCount * 2 }));
+    const movieScore = (m: Movie) =>
+      (m.viewsCount || 0) +
+      (deltaViewCounts[`movie_${m.id}`] || 0) +
+      ((m.likesCount || 0) + (deltaLikeCounts[`movie_${m.id}`] || 0)) * 2;
+    const seriesScore = (s: Series) =>
+      (s.viewsCount || 0) +
+      (deltaViewCounts[`series_${s.id}`] || 0) +
+      ((s.likesCount || 0) + (deltaLikeCounts[`series_${s.id}`] || 0)) * 2;
+    const tMovies = movies.filter((m) => m.isTrending).map((m) => ({ kind: 'movie' as const, item: m, score: movieScore(m) }));
+    const tSeries = series.filter((s) => s.isTrending).map((s) => ({ kind: 'series' as const, item: s, score: seriesScore(s) }));
     const combined = [...tMovies, ...tSeries].sort((a, b) => b.score - a.score);
     if (combined.length > 0) return combined.slice(0, 14);
     return [
-      ...movies.map((m) => ({ kind: 'movie' as const, item: m, score: m.viewsCount })),
-      ...series.map((s) => ({ kind: 'series' as const, item: s, score: s.viewsCount })),
+      ...movies.map((m) => ({ kind: 'movie' as const, item: m, score: (m.viewsCount || 0) + (deltaViewCounts[`movie_${m.id}`] || 0) })),
+      ...series.map((s) => ({ kind: 'series' as const, item: s, score: (s.viewsCount || 0) + (deltaViewCounts[`series_${s.id}`] || 0) })),
     ]
       .sort((a, b) => b.score - a.score)
       .slice(0, 14);
-  }, [movies, series]);
+  }, [deltaLikeCounts, deltaViewCounts, movies, series]);
 
   const popularMovies = useMemo(
     () =>
       [...movies]
         .filter((m) => m.isPopular || movies.length <= 6)
-        .sort((a, b) => b.viewsCount + b.likesCount * 2 - (a.viewsCount + a.likesCount * 2))
+        .sort(
+          (a, b) =>
+            (b.viewsCount || 0) +
+            (deltaViewCounts[`movie_${b.id}`] || 0) +
+            ((b.likesCount || 0) + (deltaLikeCounts[`movie_${b.id}`] || 0)) * 2 -
+            ((a.viewsCount || 0) +
+              (deltaViewCounts[`movie_${a.id}`] || 0) +
+              ((a.likesCount || 0) + (deltaLikeCounts[`movie_${a.id}`] || 0)) * 2)
+        )
         .slice(0, 12),
-    [movies]
+    [deltaLikeCounts, deltaViewCounts, movies]
   );
 
   const featuredSeries = useMemo(
@@ -148,9 +168,14 @@ export const HomePage: React.FC<HomePageProps> = ({
     () =>
       [...series]
         .filter((s) => s.isPopular || series.length <= 6)
-        .sort((a, b) => b.viewsCount - a.viewsCount)
+        .sort(
+          (a, b) =>
+            (b.viewsCount || 0) +
+            (deltaViewCounts[`series_${b.id}`] || 0) -
+            ((a.viewsCount || 0) + (deltaViewCounts[`series_${a.id}`] || 0))
+        )
         .slice(0, 12),
-    [series]
+    [deltaViewCounts, series]
   );
 
   const recentlyAdded = useMemo(() => {
@@ -440,7 +465,7 @@ export const HomePage: React.FC<HomePageProps> = ({
                     duration={v.duration}
                     isVip={v.isVip}
                     fallbackType="video"
-                    meta={[v.category, `${formatNumber(v.viewsCount)} ${t('detail.views')}`, formatDate(v.uploadDate)]}
+                    meta={[v.category, `${formatNumber((v.viewsCount || 0) + (deltaViewCounts[`video_${v.id}`] || 0))} ${t('detail.views')}`, formatDate(v.uploadDate)]}
                     onOpen={() => onNavigate({ page: 'video-detail', id: v.id })}
                   />
                 ))}
