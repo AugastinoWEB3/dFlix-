@@ -517,3 +517,48 @@ export interface DeltaNotificationState {
   readIds: string[];
   deletedIds: string[];
 }
+
+export interface DeltaAnalyticsSessionRecord {
+  id: string;
+  userId: string;
+  did: string;
+  visitorId: string;
+  dateKey: string;
+  monthKey: string;
+  yearKey: string;
+  deviceCategory: 'desktop' | 'mobile' | 'tablet';
+  isNewUser: boolean;
+  pageViews: number;
+  contentViews: number;
+  watchSeconds: number;
+  createdAtIso: string;
+  updatedAtIso: string;
+}
+
+export interface DeltaAnalyticsSearchLogRecord {
+  id: string;
+  userId: string;
+  did: string;
+  query: string;
+  resultsCount: number;
+  dateKey: string;
+  createdAtIso: string;
+}
+
+export interface DeltaContentViewRecord {
+  id: string;
+  userId: string;
+  did: string;
+  contentId: string;
+  contentType: TrackedContentViewType;
+  createdAtIso: string;
+}
+
+export interface DeltaAnalyticsPayload {
+  users: DeltaAuthRecord[];
+  sessions: DeltaAnalyticsSessionRecord[];
+  searchLogs: DeltaAnalyticsSearchLogRecord[];
+  contentViews: DeltaContentViewRecord[];
+  viewCountsByKey: Record<string, number>;
+}
+

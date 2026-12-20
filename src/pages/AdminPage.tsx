@@ -77,7 +77,10 @@ import {
   waitForPendingViewsReset,
 } from '../services/firestoreService';
 import { seedStarterCatalog } from '../services/seedService';
-import { fetchDeltaCloudLikeCounts } from '../services/deltaAuthService';
+import {
+  fetchDeltaAnalyticsForAdmin,
+  fetchDeltaCloudLikeCounts,
+} from '../services/deltaAuthService';
 import {
   estimateReadTime,
   formatCompactNumber,
@@ -97,6 +100,7 @@ import type {
   CommentItem,
   ContentStatus,
   ContentViewRecord,
+  DeltaAnalyticsPayload,
   Episode,
   GenreItem,
   HeroBanner,
@@ -140,7 +144,9 @@ export const AdminPage: React.FC<AdminPageProps> = ({
     isSuperAdmin,
     isContentAdmin,
     isAnalyticsAdmin,
+    canQueryAdminFirestore,
     canAccessAdminStudio,
+    getAdminBearerToken,
     effectiveDisplayName,
   } = useAuth();
   const hasAdminIdentity = Boolean(user || deltaUser);
@@ -164,6 +170,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({
   const [sessions, setSessions] = useState<AnalyticsSession[]>([]);
   const [searchLogs, setSearchLogs] = useState<AnalyticsSearchLog[]>([]);
   const [contentViews, setContentViews] = useState<ContentViewRecord[]>([]);
+  const [deltaAnalytics, setDeltaAnalytics] = useState<DeltaAnalyticsPayload | null>(null);
   const [users, setUsers] = useState<UserProfile[]>([]);
   const [admins, setAdmins] = useState<AdminRecord[]>([]);
   const [vipPlans, setVipPlans] = useState<VipPlan[]>([]);
@@ -248,7 +255,9 @@ export const AdminPage: React.FC<AdminPageProps> = ({
     setLoading(true);
     try {
       await waitForPendingViewsReset();
-      const canQueryProtectedFirestore = Boolean(user);
+      const canQueryProtectedFirestore = canQueryAdminFirestore;
+      const adminToken = await getAdminBearerToken().catch(() => null);
+      const deltaAnalyticsPromise = fetchDeltaAnalyticsForAdmin(adminToken);
       const [
         mv,
         sr,
@@ -299,6 +308,8 @@ export const AdminPage: React.FC<AdminPageProps> = ({
       setContentViews(cv);
       setVipPlans(vp);
       setConfig(cf);
+      const da = await deltaAnalyticsPromise.catch(() => null);
+      setDeltaAnalytics(da);
 
       if (canQueryProtectedFirestore && isContentAdmin) {
         const cm = await fetchAllCommentsForAdmin().catch(() => []);
@@ -318,7 +329,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({
     } finally {
       setLoading(false);
     }
-  }, [canAccessAdminStudio, isContentAdmin, isSuperAdmin, user]);
+  }, [canAccessAdminStudio, canQueryAdminFirestore, getAdminBearerToken, isContentAdmin, isSuperAdmin]);
 
   useEffect(() => {
     void loadAdminData();
@@ -1099,6 +1110,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({
               sessions={sessions}
               searchLogs={searchLogs}
               contentViews={contentViews}
+              deltaAnalytics={deltaAnalytics}
               users={users}
               movies={movies}
               series={seriesList}

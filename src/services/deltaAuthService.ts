@@ -1,13 +1,16 @@
 import { normalizeDeltaAvatar, safeAvatarUrl } from '../lib/sanitize';
 import type {
   CommentItem,
+  DeltaAnalyticsPayload,
   DeltaAuthRecord,
   DeltaAuthTokenResult,
   DeltaCloudBridgeMode,
   DeltaIdentityToken,
   DeltaNotificationState,
   DeltaVerifiedUser,
+  MyListItem,
   NotificationCategoryPreferences,
+  TrackedContentViewType,
 } from '../types';
 
 declare global {
@@ -797,3 +800,204 @@ export async function clearAllDeltaNotifications(
   }
   return Array.isArray(payload.deletedIds) ? payload.deletedIds : ids;
 }
+
+export async function fetchDeltaMyList(sessionToken: string): Promise<MyListItem[]> {
+  if (!sessionToken) return [];
+  const apiBase = resolveBackendApiBaseUrl();
+  const response = await fetch(`${apiBase}/api/delta/mylist`, {
+    method: 'GET',
+    headers: { Authorization: `Bearer ${sessionToken}` },
+  });
+  if (!response.ok) return [];
+  const payload = (await response.json().catch(() => ({}))) as {
+    items?: Array<Omit<MyListItem, 'addedAt'> & { addedAtIso?: string }>;
+  };
+  if (!Array.isArray(payload.items)) return [];
+  return payload.items.map((item) => ({
+    id: item.id || `${item.contentType}_${item.contentId}`,
+    userId: item.userId,
+    contentId: item.contentId,
+    contentType: item.contentType,
+    title: item.title,
+    posterUrl: item.posterUrl,
+    releaseYear: item.releaseYear,
+    category: item.category,
+    duration: item.duration,
+    contentRating: item.contentRating,
+    addedAt: null,
+  }));
+}
+
+export async function addDeltaMyListItem(
+  sessionToken: string,
+  item: Omit<MyListItem, 'id' | 'userId' | 'addedAt'>
+): Promise<MyListItem> {
+  const apiBase = resolveBackendApiBaseUrl();
+  const response = await fetch(`${apiBase}/api/delta/mylist`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${sessionToken}`,
+    },
+    body: JSON.stringify(item),
+  });
+  const payload = (await response.json().catch(() => ({}))) as {
+    item?: Omit<MyListItem, 'addedAt'>;
+    error?: string;
+  };
+  if (!response.ok || !payload.item) {
+    throw new Error(payload.error || 'Unable to save item to My List.');
+  }
+  return {
+    id: payload.item.id || `${item.contentType}_${item.contentId}`,
+    userId: payload.item.userId,
+    contentId: payload.item.contentId,
+    contentType: payload.item.contentType,
+    title: payload.item.title,
+    posterUrl: payload.item.posterUrl,
+    releaseYear: payload.item.releaseYear,
+    category: payload.item.category,
+    duration: payload.item.duration,
+    contentRating: payload.item.contentRating,
+    addedAt: null,
+  };
+}
+
+export async function removeDeltaMyListItem(
+  sessionToken: string,
+  contentType: 'movie' | 'series' | 'video',
+  contentId: string
+): Promise<void> {
+  const apiBase = resolveBackendApiBaseUrl();
+  const response = await fetch(
+    `${apiBase}/api/delta/mylist/${encodeURIComponent(contentType)}/${encodeURIComponent(contentId)}`,
+    {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${sessionToken}` },
+    }
+  );
+  if (!response.ok) {
+    const payload = (await response.json().catch(() => ({}))) as { error?: string };
+    throw new Error(payload.error || 'Unable to remove item from My List.');
+  }
+}
+
+export async function ensureDeltaAnalyticsSession(
+  sessionToken: string,
+  deviceCategory?: 'desktop' | 'mobile' | 'tablet'
+): Promise<void> {
+  if (!sessionToken) return;
+  const apiBase = resolveBackendApiBaseUrl();
+  await fetch(`${apiBase}/api/delta/analytics/session`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${sessionToken}`,
+    },
+    body: JSON.stringify(deviceCategory ? { deviceCategory } : {}),
+  }).catch(() => undefined);
+}
+
+export async function recordDeltaPageView(sessionToken: string): Promise<void> {
+  if (!sessionToken) return;
+  const apiBase = resolveBackendApiBaseUrl();
+  await fetch(`${apiBase}/api/delta/analytics/page-view`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${sessionToken}` },
+  }).catch(() => undefined);
+}
+
+export async function recordDeltaContentView(
+  sessionToken: string,
+  contentType: TrackedContentViewType,
+  contentId: string
+): Promise<{ recorded: boolean; alreadyViewed: boolean }> {
+  if (!sessionToken) return { recorded: false, alreadyViewed: false };
+  const apiBase = resolveBackendApiBaseUrl();
+  try {
+    const response = await fetch(`${apiBase}/api/delta/analytics/content-view`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${sessionToken}`,
+      },
+      body: JSON.stringify({ contentType, contentId }),
+    });
+    if (!response.ok) return { recorded: false, alreadyViewed: false };
+    const payload = (await response.json().catch(() => ({}))) as {
+      recorded?: boolean;
+      alreadyViewed?: boolean;
+    };
+    return {
+      recorded: Boolean(payload.recorded),
+      alreadyViewed: Boolean(payload.alreadyViewed),
+    };
+  } catch {
+    return { recorded: false, alreadyViewed: false };
+  }
+}
+
+export async function recordDeltaWatchSeconds(
+  sessionToken: string,
+  deltaSeconds: number
+): Promise<void> {
+  if (!sessionToken) return;
+  const clamped = Math.max(0, Math.min(3600, Math.round(deltaSeconds)));
+  if (clamped === 0) return;
+  const apiBase = resolveBackendApiBaseUrl();
+  await fetch(`${apiBase}/api/delta/analytics/watch`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${sessionToken}`,
+    },
+    body: JSON.stringify({ deltaSeconds: clamped }),
+  }).catch(() => undefined);
+}
+
+export async function recordDeltaSearchQuery(
+  sessionToken: string,
+  queryText: string,
+  resultsCount: number
+): Promise<void> {
+  if (!sessionToken) return;
+  const clean = queryText.trim().slice(0, 120);
+  if (!clean) return;
+  const apiBase = resolveBackendApiBaseUrl();
+  await fetch(`${apiBase}/api/delta/analytics/search`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${sessionToken}`,
+    },
+    body: JSON.stringify({ query: clean, resultsCount: Math.max(0, Math.round(resultsCount)) }),
+  }).catch(() => undefined);
+}
+
+export async function fetchDeltaAnalyticsForAdmin(
+  bearerToken: string | null
+): Promise<DeltaAnalyticsPayload | null> {
+  if (!bearerToken) return null;
+  const apiBase = resolveBackendApiBaseUrl();
+  try {
+    const response = await fetch(`${apiBase}/api/admin/delta-analytics`, {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${bearerToken}` },
+    });
+    if (!response.ok) return null;
+    const payload = (await response.json()) as Partial<DeltaAnalyticsPayload>;
+    return {
+      users: Array.isArray(payload.users) ? payload.users : [],
+      sessions: Array.isArray(payload.sessions) ? payload.sessions : [],
+      searchLogs: Array.isArray(payload.searchLogs) ? payload.searchLogs : [],
+      contentViews: Array.isArray(payload.contentViews) ? payload.contentViews : [],
+      viewCountsByKey:
+        payload.viewCountsByKey && typeof payload.viewCountsByKey === 'object'
+          ? payload.viewCountsByKey
+          : {},
+    };
+  } catch {
+    return null;
+  }
+}
+

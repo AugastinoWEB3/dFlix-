@@ -55,7 +55,7 @@ export const MyListPage: React.FC<{
   onNavigate: (route: AppRoute) => void;
   onOpenAuth: () => void;
 }> = ({ myList, watchHistory, onRemoveItem, onRefreshHistory, onNavigate, onOpenAuth }) => {
-  const { user } = useAuth();
+  const { user, isCloudSessionReady } = useAuth();
   const { t } = useI18n();
   const [tab, setTab] = useState<'list' | 'history'>('list');
   const [confirmClear, setConfirmClear] = useState(false);
@@ -80,7 +80,7 @@ export const MyListPage: React.FC<{
     }
   };
 
-  if (!user) {
+  if (!isCloudSessionReady) {
     return (
       <div className="max-w-xl mx-auto px-4 py-24 text-center space-y-4">
         <Bookmark className="w-12 h-12 text-[#FF7A00] mx-auto" />
@@ -254,7 +254,9 @@ export const MyListPage: React.FC<{
         message="This will remove all watch progress and Continue Watching records from your account."
         onCancel={() => setConfirmClear(false)}
         onConfirm={async () => {
-          await clearUserWatchHistory(user.uid);
+          if (user) {
+            await clearUserWatchHistory(user.uid);
+          }
           onRefreshHistory();
           setConfirmClear(false);
         }}

@@ -32,7 +32,7 @@ import {
   saveWatchProgress,
   toggleLike,
 } from '../services/firestoreService';
-import { toggleDeltaCloudLike } from '../services/deltaAuthService';
+import { recordDeltaWatchSeconds, toggleDeltaCloudLike } from '../services/deltaAuthService';
 import { formatSecondsClock, parseSubtitleTracks } from '../lib/sanitize';
 import { useAuth } from '../context/AuthContext';
 import { useI18n } from '../i18n/i18nContext';
@@ -424,7 +424,13 @@ export const MovieDetailPage: React.FC<MovieDetailPageProps> = ({
 
   const handleSaveProgress = useCallback(
     async (progressSeconds: number, durationSeconds: number, completed: boolean, deltaWatched: number) => {
-      if (!movie || !user) return;
+      if (!movie) return;
+      if (!user) {
+        if (deltaSessionToken && deltaWatched > 0) {
+          void recordDeltaWatchSeconds(deltaSessionToken, deltaWatched);
+        }
+        return;
+      }
       if (profile?.privacyShowHistory !== false) {
         await saveWatchProgress({
           contentId: movie.id,
@@ -445,7 +451,7 @@ export const MovieDetailPage: React.FC<MovieDetailPageProps> = ({
       }
       await recordWatchTelemetry('movie', movie.id, deltaWatched, completed && !historyItem?.completed);
     },
-    [historyItem?.completed, movie, onRefreshHistory, profile?.privacyShowHistory, user]
+    [deltaSessionToken, historyItem?.completed, movie, onRefreshHistory, profile?.privacyShowHistory, user]
   );
 
   const handleLike = async () => {
@@ -787,7 +793,7 @@ export const SeriesDetailPage: React.FC<SeriesDetailPageProps> = ({
   const {
     user,
     profile,
-    isAnalyticsAdmin,
+    canQueryAdminFirestore,
     deltaSessionToken,
     isCloudSessionReady,
     effectiveLikeOwnerId,
@@ -799,6 +805,10 @@ export const SeriesDetailPage: React.FC<SeriesDetailPageProps> = ({
   const [episodes, setEpisodes] = useState<Episode[]>([]);
   const [loading, setLoading] = useState(true);
   const [loadingEps, setLoadingEps] = useState(false);
+  const [seasonsError, setSeasonsError] = useState(false);
+  const [episodesError, setEpisodesError] = useState(false);
+  const [seasonsReloadKey, setSeasonsReloadKey] = useState(0);
+  const [episodesReloadKey, setEpisodesReloadKey] = useState(0);
   const [playingEpisode, setPlayingEpisode] = useState<Episode | null>(null);
   const [playingTrailer, setPlayingTrailer] = useState(false);
   const [moreInfoOpen, setMoreInfoOpen] = useState(false);
@@ -808,14 +818,27 @@ export const SeriesDetailPage: React.FC<SeriesDetailPageProps> = ({
   useEffect(() => {
     let active = true;
     setLoading(true);
+    setSeasonsError(false);
     setPlayingEpisode(null);
     setPlayingTrailer(false);
     setMoreInfoOpen(false);
-    Promise.all([fetchSeriesById(seriesId), fetchSeasons(seriesId, isAnalyticsAdmin)])
+    const loadSeasonsSafe = async (): Promise<Season[]> => {
+      try {
+        return await fetchSeasons(seriesId, canQueryAdminFirestore);
+      } catch (err) {
+        if (canQueryAdminFirestore) {
+          // Fall back to published-only query if Firebase admin claims are stale or absent
+          return fetchSeasons(seriesId, false);
+        }
+        throw err;
+      }
+    };
+    Promise.all([fetchSeriesById(seriesId), loadSeasonsSafe()])
       .then(([sData, sList]) => {
         if (!active) return;
         setSeries(sData);
         setSeasons(sList);
+        setSeasonsError(false);
         const chosen =
           (initialSeasonId && sList.find((x) => x.id === initialSeasonId)?.id) ||
           sList[0]?.id ||
@@ -823,11 +846,15 @@ export const SeriesDetailPage: React.FC<SeriesDetailPageProps> = ({
         setActiveSeasonId(chosen);
         setLoading(false);
       })
-      .catch(() => active && setLoading(false));
+      .catch(() => {
+        if (!active) return;
+        setSeasonsError(true);
+        setLoading(false);
+      });
     return () => {
       active = false;
     };
-  }, [seriesId, initialSeasonId, isAnalyticsAdmin, viewsResetEpoch]);
+  }, [seriesId, initialSeasonId, canQueryAdminFirestore, viewsResetEpoch, seasonsReloadKey]);
 
   useUniqueContentView({
     contentType: 'series',
@@ -890,14 +917,28 @@ export const SeriesDetailPage: React.FC<SeriesDetailPageProps> = ({
   useEffect(() => {
     if (!activeSeasonId) {
       setEpisodes([]);
+      setEpisodesError(false);
       return;
     }
     let active = true;
     setLoadingEps(true);
-    fetchEpisodes(seriesId, activeSeasonId, isAnalyticsAdmin)
+    setEpisodesError(false);
+    const loadEpisodesSafe = async (): Promise<Episode[]> => {
+      try {
+        return await fetchEpisodes(seriesId, activeSeasonId, canQueryAdminFirestore);
+      } catch (err) {
+        if (canQueryAdminFirestore) {
+          // Fall back to published-only query if Firebase admin claims are stale or absent
+          return fetchEpisodes(seriesId, activeSeasonId, false);
+        }
+        throw err;
+      }
+    };
+    loadEpisodesSafe()
       .then((eps) => {
         if (!active) return;
         setEpisodes(eps);
+        setEpisodesError(false);
         setLoadingEps(false);
         if (initialEpisodeId && autoplay) {
           const found = eps.find((e) => e.id === initialEpisodeId);
@@ -911,12 +952,16 @@ export const SeriesDetailPage: React.FC<SeriesDetailPageProps> = ({
           }, 120);
         }
       })
-      .catch(() => active && setLoadingEps(false));
+      .catch(() => {
+        if (!active) return;
+        setEpisodesError(true);
+        setLoadingEps(false);
+      });
     return () => {
       active = false;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeSeasonId, seriesId, isAnalyticsAdmin, initialEpisodeId]);
+  }, [activeSeasonId, seriesId, canQueryAdminFirestore, initialEpisodeId, episodesReloadKey]);
 
   const inList = myList.some((i) => i.contentType === 'series' && i.contentId === seriesId);
   const isLiked = effectiveLikeOwnerId ? likedIds.has(`${effectiveLikeOwnerId}_series_${seriesId}`) : false;
@@ -934,7 +979,13 @@ export const SeriesDetailPage: React.FC<SeriesDetailPageProps> = ({
 
   const handleEpisodeProgress = useCallback(
     async (ep: Episode, progressSeconds: number, durationSeconds: number, completed: boolean, deltaWatched: number) => {
-      if (!series || !user) return;
+      if (!series) return;
+      if (!user) {
+        if (deltaSessionToken && deltaWatched > 0) {
+          void recordDeltaWatchSeconds(deltaSessionToken, deltaWatched);
+        }
+        return;
+      }
       const existing = progressMap.get(ep.id);
       if (profile?.privacyShowHistory !== false) {
         await saveWatchProgress({
@@ -959,7 +1010,7 @@ export const SeriesDetailPage: React.FC<SeriesDetailPageProps> = ({
         seasonId: ep.seasonId,
       });
     },
-    [onRefreshHistory, profile?.privacyShowHistory, progressMap, series, user]
+    [deltaSessionToken, onRefreshHistory, profile?.privacyShowHistory, progressMap, series, user]
   );
 
   const handleEpisodeLike = useCallback(
@@ -1315,13 +1366,35 @@ export const SeriesDetailPage: React.FC<SeriesDetailPageProps> = ({
             )}
           </div>
 
-          {seasons.length === 0 ? (
+          {seasonsError ? (
+            <div className="py-8 flex flex-col sm:flex-row sm:items-center gap-3">
+              <p className="text-sm text-[#3A5448] dark:text-[#B3B3B3]">Unable to load seasons right now.</p>
+              <button
+                type="button"
+                onClick={() => setSeasonsReloadKey((k) => k + 1)}
+                className="px-4 py-1.5 rounded-lg bg-[#FF7A00] hover:bg-[#E56D00] text-white text-xs font-semibold self-start"
+              >
+                Retry
+              </button>
+            </div>
+          ) : seasons.length === 0 ? (
             <p className="text-sm text-[#3A5448] dark:text-[#B3B3B3] py-8">{t('detail.noSeasons')}</p>
           ) : loadingEps ? (
             <div className="space-y-3">
               {[1, 2, 3].map((i) => (
                 <div key={i} className="h-28 rounded-xl animate-pulse bg-[#F4F6F5] dark:bg-[#202020]" />
               ))}
+            </div>
+          ) : episodesError ? (
+            <div className="py-8 flex flex-col sm:flex-row sm:items-center gap-3">
+              <p className="text-sm text-[#3A5448] dark:text-[#B3B3B3]">Unable to load episodes right now.</p>
+              <button
+                type="button"
+                onClick={() => setEpisodesReloadKey((k) => k + 1)}
+                className="px-4 py-1.5 rounded-lg bg-[#FF7A00] hover:bg-[#E56D00] text-white text-xs font-semibold self-start"
+              >
+                Retry
+              </button>
             </div>
           ) : episodes.length === 0 ? (
             <p className="text-sm text-[#3A5448] dark:text-[#B3B3B3] py-8">{t('detail.noEpisodes')}</p>
@@ -1591,7 +1664,13 @@ export const VideoDetailPage: React.FC<VideoDetailPageProps> = ({
 
   const handleProgress = useCallback(
     async (progressSeconds: number, durationSeconds: number, completed: boolean, deltaWatched: number) => {
-      if (!video || !user) return;
+      if (!video) return;
+      if (!user) {
+        if (deltaSessionToken && deltaWatched > 0) {
+          void recordDeltaWatchSeconds(deltaSessionToken, deltaWatched);
+        }
+        return;
+      }
       if (profile?.privacyShowHistory !== false) {
         await saveWatchProgress({
           contentId: video.id,
@@ -1612,7 +1691,7 @@ export const VideoDetailPage: React.FC<VideoDetailPageProps> = ({
       }
       await recordWatchTelemetry('video', video.id, deltaWatched, completed && !historyItem?.completed);
     },
-    [historyItem?.completed, onRefreshHistory, profile?.privacyShowHistory, user, video]
+    [deltaSessionToken, historyItem?.completed, onRefreshHistory, profile?.privacyShowHistory, user, video]
   );
 
   if (loading) {

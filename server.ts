@@ -511,6 +511,76 @@ const deltaCommentsById = new Map<string, DeltaCloudComment>();
 const deltaLikesByKey = new Map<string, DeltaCloudLike>();
 const deltaNotificationsByDid = new Map<string, DeltaCloudNotificationState>();
 
+type DeltaMyListContentType = 'movie' | 'series' | 'video';
+
+interface DeltaMyListRecord {
+  id: string;
+  userId: string;
+  did: string;
+  contentId: string;
+  contentType: DeltaMyListContentType;
+  title: string;
+  posterUrl: string;
+  releaseYear: number;
+  category: string;
+  duration: string;
+  contentRating: string;
+  addedAtMs: number;
+  addedAtIso: string;
+}
+
+interface DeltaAnalyticsSessionRecord {
+  id: string;
+  userId: string;
+  did: string;
+  visitorId: string;
+  dateKey: string;
+  monthKey: string;
+  yearKey: string;
+  deviceCategory: 'desktop' | 'mobile' | 'tablet';
+  isNewUser: boolean;
+  pageViews: number;
+  contentViews: number;
+  watchSeconds: number;
+  createdAtIso: string;
+  updatedAtIso: string;
+}
+
+interface DeltaAnalyticsSearchLogRecord {
+  id: string;
+  userId: string;
+  did: string;
+  query: string;
+  resultsCount: number;
+  dateKey: string;
+  createdAtIso: string;
+}
+
+interface DeltaContentViewRecord {
+  id: string;
+  userId: string;
+  did: string;
+  contentId: string;
+  contentType: DeltaCommentContentType;
+  createdAtIso: string;
+}
+
+const deltaMyListByDid = new Map<string, Map<string, DeltaMyListRecord>>();
+const deltaAnalyticsSessionsById = new Map<string, DeltaAnalyticsSessionRecord>();
+const deltaContentViewsByKey = new Map<string, DeltaContentViewRecord>();
+const deltaSearchLogs: DeltaAnalyticsSearchLogRecord[] = [];
+
+const VALID_MYLIST_CONTENT_TYPES = new Set<DeltaMyListContentType>(['movie', 'series', 'video']);
+const VALID_DEVICE_CATEGORIES = new Set<'desktop' | 'mobile' | 'tablet'>([
+  'desktop',
+  'mobile',
+  'tablet',
+]);
+const MAX_MYLIST_ITEMS_PER_DID = 200;
+const MAX_ANALYTICS_SESSIONS = 2000;
+const MAX_ANALYTICS_SEARCH_LOGS = 500;
+const MAX_CONTENT_VIEW_RECORDS = 5000;
+
 const VALID_COMMENT_CONTENT_TYPES = new Set<DeltaCommentContentType>([
   'movie',
   'series',
@@ -529,6 +599,92 @@ const VALID_LIKE_CONTENT_TYPES = new Set<DeltaLikeContentType>([
 
 function isSafeInteractionId(id: string): boolean {
   return /^[a-zA-Z0-9_-]{1,128}$/.test(id);
+}
+
+function sanitizeMyListPosterUrl(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 2048) return '';
+  if (trimmed.startsWith('./') && !trimmed.includes('..') && !/[\r\n"'<>]/.test(trimmed)) {
+    return trimmed;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return parsed.toString();
+    }
+  } catch {
+    return '';
+  }
+  return '';
+}
+
+function getServerDateKeys(now = new Date()): { dateKey: string; monthKey: string; yearKey: string } {
+  const y = now.getUTCFullYear();
+  const m = String(now.getUTCMonth() + 1).padStart(2, '0');
+  const d = String(now.getUTCDate()).padStart(2, '0');
+  return {
+    dateKey: `${y}-${m}-${d}`,
+    monthKey: `${y}-${m}`,
+    yearKey: String(y),
+  };
+}
+
+function getDeltaAnalyticsSessionId(did: string, dateKey: string): string {
+  const didHash = crypto.createHash('sha256').update(did).digest('hex').slice(0, 12);
+  return `dses_${dateKey.replace(/-/g, '')}_${didHash}`;
+}
+
+function getDeltaVisitorId(did: string): string {
+  const didHash = crypto.createHash('sha256').update(`visitor:${did}`).digest('hex').slice(0, 16);
+  return `dv_${didHash}`;
+}
+
+function ensureDeltaSessionRecord(
+  did: string,
+  deviceCategory?: 'desktop' | 'mobile' | 'tablet'
+): { session: DeltaAnalyticsSessionRecord; created: boolean } {
+  const now = new Date();
+  const nowIso = now.toISOString();
+  const { dateKey, monthKey, yearKey } = getServerDateKeys(now);
+  const sessionId = getDeltaAnalyticsSessionId(did, dateKey);
+  const existing = deltaAnalyticsSessionsById.get(sessionId);
+  if (existing) {
+    if (deviceCategory && VALID_DEVICE_CATEGORIES.has(deviceCategory)) {
+      existing.deviceCategory = deviceCategory;
+    }
+    existing.updatedAtIso = nowIso;
+    return { session: existing, created: false };
+  }
+
+  const record = deltaRecordsByDid.get(did);
+  const isNewUser = Boolean(
+    record && record.authCount <= 1 && (record.firstAuthenticatedAt || '').slice(0, 10) === dateKey
+  );
+  const session: DeltaAnalyticsSessionRecord = {
+    id: sessionId,
+    userId: `delta_${did}`,
+    did,
+    visitorId: getDeltaVisitorId(did),
+    dateKey,
+    monthKey,
+    yearKey,
+    deviceCategory: deviceCategory && VALID_DEVICE_CATEGORIES.has(deviceCategory) ? deviceCategory : 'mobile',
+    isNewUser,
+    pageViews: 1,
+    contentViews: 0,
+    watchSeconds: 0,
+    createdAtIso: nowIso,
+    updatedAtIso: nowIso,
+  };
+  deltaAnalyticsSessionsById.set(sessionId, session);
+  if (deltaAnalyticsSessionsById.size > MAX_ANALYTICS_SESSIONS) {
+    const oldestKey = Array.from(deltaAnalyticsSessionsById.entries()).sort((a, b) =>
+      a[1].updatedAtIso.localeCompare(b[1].updatedAtIso)
+    )[0]?.[0];
+    if (oldestKey) deltaAnalyticsSessionsById.delete(oldestKey);
+  }
+  return { session, created: true };
 }
 
 function sanitizeNotificationPrefs(raw: unknown, base?: DeltaNotificationCategoryPrefs): DeltaNotificationCategoryPrefs {
@@ -592,6 +748,10 @@ function loadDeltaInteractionsFromDisk(): void {
       comments?: unknown;
       likes?: unknown;
       notifications?: unknown;
+      myList?: unknown;
+      analyticsSessions?: unknown;
+      contentViews?: unknown;
+      searchLogs?: unknown;
     };
     if (Array.isArray(parsed.comments)) {
       for (const item of parsed.comments) {
@@ -661,6 +821,139 @@ function loadDeltaInteractionsFromDisk(): void {
         }
       }
     }
+    if (Array.isArray(parsed.myList)) {
+      for (const item of parsed.myList) {
+        if (
+          item &&
+          typeof item.did === 'string' &&
+          item.did.trim() &&
+          typeof item.contentId === 'string' &&
+          isSafeInteractionId(item.contentId) &&
+          VALID_MYLIST_CONTENT_TYPES.has(item.contentType)
+        ) {
+          const did = item.did.trim().slice(0, 128);
+          const id = `${item.contentType}_${item.contentId}`;
+          let bucket = deltaMyListByDid.get(did);
+          if (!bucket) {
+            bucket = new Map();
+            deltaMyListByDid.set(did, bucket);
+          }
+          if (bucket.size < MAX_MYLIST_ITEMS_PER_DID) {
+            const addedAtMs =
+              typeof item.addedAtMs === 'number' && Number.isFinite(item.addedAtMs)
+                ? Math.max(0, Math.floor(item.addedAtMs))
+                : Date.parse(String(item.addedAtIso || '')) || Date.now();
+            bucket.set(id, {
+              id,
+              userId: `delta_${did}`,
+              did,
+              contentId: item.contentId,
+              contentType: item.contentType,
+              title: typeof item.title === 'string' ? item.title.trim().slice(0, 200) : '',
+              posterUrl: sanitizeMyListPosterUrl(item.posterUrl),
+              releaseYear:
+                typeof item.releaseYear === 'number' && Number.isFinite(item.releaseYear)
+                  ? Math.max(1900, Math.min(2100, Math.round(item.releaseYear)))
+                  : new Date().getUTCFullYear(),
+              category: typeof item.category === 'string' ? item.category.trim().slice(0, 100) : '',
+              duration: typeof item.duration === 'string' ? item.duration.trim().slice(0, 40) : '',
+              contentRating: typeof item.contentRating === 'string' ? item.contentRating.trim().slice(0, 20) : '',
+              addedAtMs,
+              addedAtIso:
+                typeof item.addedAtIso === 'string' && item.addedAtIso
+                  ? item.addedAtIso
+                  : new Date(addedAtMs).toISOString(),
+            });
+          }
+        }
+      }
+    }
+    if (Array.isArray(parsed.analyticsSessions)) {
+      for (const item of parsed.analyticsSessions) {
+        if (
+          item &&
+          typeof item.id === 'string' &&
+          isSafeInteractionId(item.id) &&
+          typeof item.did === 'string' &&
+          item.did.trim() &&
+          typeof item.dateKey === 'string' &&
+          /^\d{4}-\d{2}-\d{2}$/.test(item.dateKey)
+        ) {
+          const did = item.did.trim().slice(0, 128);
+          deltaAnalyticsSessionsById.set(item.id, {
+            id: item.id,
+            userId: `delta_${did}`,
+            did,
+            visitorId: typeof item.visitorId === 'string' && item.visitorId ? item.visitorId.slice(0, 64) : getDeltaVisitorId(did),
+            dateKey: item.dateKey,
+            monthKey: typeof item.monthKey === 'string' && /^\d{4}-\d{2}$/.test(item.monthKey) ? item.monthKey : item.dateKey.slice(0, 7),
+            yearKey: typeof item.yearKey === 'string' && /^\d{4}$/.test(item.yearKey) ? item.yearKey : item.dateKey.slice(0, 4),
+            deviceCategory: VALID_DEVICE_CATEGORIES.has(item.deviceCategory) ? item.deviceCategory : 'mobile',
+            isNewUser: Boolean(item.isNewUser),
+            pageViews: typeof item.pageViews === 'number' && Number.isFinite(item.pageViews) && item.pageViews >= 0 ? Math.floor(item.pageViews) : 0,
+            contentViews: typeof item.contentViews === 'number' && Number.isFinite(item.contentViews) && item.contentViews >= 0 ? Math.floor(item.contentViews) : 0,
+            watchSeconds: typeof item.watchSeconds === 'number' && Number.isFinite(item.watchSeconds) && item.watchSeconds >= 0 ? Math.floor(item.watchSeconds) : 0,
+            createdAtIso: typeof item.createdAtIso === 'string' ? item.createdAtIso : new Date().toISOString(),
+            updatedAtIso: typeof item.updatedAtIso === 'string' ? item.updatedAtIso : new Date().toISOString(),
+          });
+        }
+      }
+    }
+    if (Array.isArray(parsed.contentViews)) {
+      for (const item of parsed.contentViews) {
+        if (
+          item &&
+          typeof item.did === 'string' &&
+          item.did.trim() &&
+          typeof item.contentId === 'string' &&
+          isSafeInteractionId(item.contentId) &&
+          VALID_COMMENT_CONTENT_TYPES.has(item.contentType)
+        ) {
+          const did = item.did.trim().slice(0, 128);
+          const id = `delta_${did}_${item.contentType}_${item.contentId}`;
+          deltaContentViewsByKey.set(id, {
+            id,
+            userId: `delta_${did}`,
+            did,
+            contentId: item.contentId,
+            contentType: item.contentType,
+            createdAtIso: typeof item.createdAtIso === 'string' ? item.createdAtIso : new Date().toISOString(),
+          });
+        }
+      }
+    }
+    if (Array.isArray(parsed.searchLogs)) {
+      for (const item of parsed.searchLogs) {
+        if (
+          item &&
+          typeof item.id === 'string' &&
+          typeof item.did === 'string' &&
+          item.did.trim() &&
+          typeof item.query === 'string' &&
+          item.query.trim()
+        ) {
+          const did = item.did.trim().slice(0, 128);
+          deltaSearchLogs.push({
+            id: item.id.slice(0, 96),
+            userId: `delta_${did}`,
+            did,
+            query: item.query.trim().slice(0, 120),
+            resultsCount:
+              typeof item.resultsCount === 'number' && Number.isFinite(item.resultsCount) && item.resultsCount >= 0
+                ? Math.min(100000, Math.floor(item.resultsCount))
+                : 0,
+            dateKey:
+              typeof item.dateKey === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(item.dateKey)
+                ? item.dateKey
+                : getServerDateKeys().dateKey,
+            createdAtIso: typeof item.createdAtIso === 'string' ? item.createdAtIso : new Date().toISOString(),
+          });
+        }
+      }
+      if (deltaSearchLogs.length > MAX_ANALYTICS_SEARCH_LOGS) {
+        deltaSearchLogs.splice(0, deltaSearchLogs.length - MAX_ANALYTICS_SEARCH_LOGS);
+      }
+    }
   } catch (err) {
     console.error('Failed to load Delta interactions:', err instanceof Error ? err.message : String(err));
   }
@@ -673,6 +966,12 @@ function saveDeltaInteractionsToDisk(): void {
     if (!fs.existsSync(dir)) {
       fs.mkdirSync(dir, { recursive: true });
     }
+    const allMyList: DeltaMyListRecord[] = [];
+    for (const bucket of deltaMyListByDid.values()) {
+      for (const item of bucket.values()) {
+        allMyList.push(item);
+      }
+    }
     const tmpPath = `${DELTA_INTERACTIONS_FILE}.tmp`;
     fs.writeFileSync(
       tmpPath,
@@ -681,6 +980,10 @@ function saveDeltaInteractionsToDisk(): void {
           comments: Array.from(deltaCommentsById.values()),
           likes: Array.from(deltaLikesByKey.values()),
           notifications: Array.from(deltaNotificationsByDid.values()),
+          myList: allMyList,
+          analyticsSessions: Array.from(deltaAnalyticsSessionsById.values()),
+          contentViews: Array.from(deltaContentViewsByKey.values()),
+          searchLogs: deltaSearchLogs,
         },
         null,
         2
@@ -1761,6 +2064,285 @@ function handleClearAllDeltaNotifications(req: Request, res: Response): void {
   res.json({ ok: true, deletedIds: [...next.deletedIds] });
 }
 
+function handleGetDeltaMyList(req: Request, res: Response): void {
+  const token = extractBearerToken(req);
+  const session = token ? verifyDeltaSession(token) : null;
+  if (!session) {
+    res.status(401).json({ error: 'Verified Delta session required.' });
+    return;
+  }
+  const bucket = deltaMyListByDid.get(session.did);
+  const items = bucket
+    ? Array.from(bucket.values()).sort((a, b) => b.addedAtMs - a.addedAtMs)
+    : [];
+  res.json({ items });
+}
+
+function handleAddDeltaMyList(req: Request, res: Response): void {
+  const token = extractBearerToken(req);
+  const session = token ? verifyDeltaSession(token) : null;
+  if (!session) {
+    res.status(401).json({ error: 'Verified Delta session required.' });
+    return;
+  }
+  const body = (req.body || {}) as Record<string, unknown>;
+  const contentType = typeof body.contentType === 'string' ? body.contentType.trim() : '';
+  const contentId = typeof body.contentId === 'string' ? body.contentId.trim() : '';
+  if (!VALID_MYLIST_CONTENT_TYPES.has(contentType as DeltaMyListContentType) || !isSafeInteractionId(contentId)) {
+    res.status(400).json({ error: 'Invalid contentType or contentId.' });
+    return;
+  }
+  const typedContentType = contentType as DeltaMyListContentType;
+  const id = `${typedContentType}_${contentId}`;
+  let bucket = deltaMyListByDid.get(session.did);
+  if (!bucket) {
+    bucket = new Map();
+    deltaMyListByDid.set(session.did, bucket);
+  }
+  const existing = bucket.get(id);
+  if (existing) {
+    res.json({ item: existing, duplicate: true });
+    return;
+  }
+  if (bucket.size >= MAX_MYLIST_ITEMS_PER_DID) {
+    res.status(400).json({ error: `My List limit reached (${MAX_MYLIST_ITEMS_PER_DID} items).` });
+    return;
+  }
+  const nowMs = Date.now();
+  const title = typeof body.title === 'string' ? body.title.trim().slice(0, 200) : '';
+  const releaseYearRaw = Number(body.releaseYear);
+  const releaseYear = Number.isFinite(releaseYearRaw)
+    ? Math.max(1900, Math.min(2100, Math.round(releaseYearRaw)))
+    : new Date(nowMs).getUTCFullYear();
+  const item: DeltaMyListRecord = {
+    id,
+    userId: `delta_${session.did}`,
+    did: session.did,
+    contentId,
+    contentType: typedContentType,
+    title: title || contentId,
+    posterUrl: sanitizeMyListPosterUrl(body.posterUrl),
+    releaseYear,
+    category: typeof body.category === 'string' ? body.category.trim().slice(0, 100) : '',
+    duration: typeof body.duration === 'string' ? body.duration.trim().slice(0, 40) : '',
+    contentRating: typeof body.contentRating === 'string' ? body.contentRating.trim().slice(0, 20) : '',
+    addedAtMs: nowMs,
+    addedAtIso: new Date(nowMs).toISOString(),
+  };
+  bucket.set(id, item);
+  saveDeltaInteractionsToDisk();
+  res.status(200).json({ item, duplicate: false });
+}
+
+function handleRemoveDeltaMyList(req: Request, res: Response): void {
+  const token = extractBearerToken(req);
+  const session = token ? verifyDeltaSession(token) : null;
+  if (!session) {
+    res.status(401).json({ error: 'Verified Delta session required.' });
+    return;
+  }
+  const contentType = typeof req.params.contentType === 'string' ? req.params.contentType.trim() : '';
+  const contentId = typeof req.params.contentId === 'string' ? req.params.contentId.trim() : '';
+  if (!VALID_MYLIST_CONTENT_TYPES.has(contentType as DeltaMyListContentType) || !isSafeInteractionId(contentId)) {
+    res.status(400).json({ error: 'Invalid contentType or contentId.' });
+    return;
+  }
+  const bucket = deltaMyListByDid.get(session.did);
+  const key = `${contentType}_${contentId}`;
+  const removed = bucket ? bucket.delete(key) : false;
+  if (removed) {
+    saveDeltaInteractionsToDisk();
+  }
+  res.json({ ok: true, removed });
+}
+
+function handleDeltaAnalyticsSession(req: Request, res: Response): void {
+  const token = extractBearerToken(req);
+  const session = token ? verifyDeltaSession(token) : null;
+  if (!session) {
+    res.status(401).json({ error: 'Verified Delta session required.' });
+    return;
+  }
+  const body = (req.body || {}) as Record<string, unknown>;
+  const deviceRaw = typeof body.deviceCategory === 'string' ? body.deviceCategory.trim().toLowerCase() : '';
+  const deviceCategory = VALID_DEVICE_CATEGORIES.has(deviceRaw as 'desktop' | 'mobile' | 'tablet')
+    ? (deviceRaw as 'desktop' | 'mobile' | 'tablet')
+    : undefined;
+  const { session: analyticsSession, created } = ensureDeltaSessionRecord(session.did, deviceCategory);
+  saveDeltaInteractionsToDisk();
+  res.json({ ok: true, sessionId: analyticsSession.id, created });
+}
+
+function handleDeltaAnalyticsPageView(req: Request, res: Response): void {
+  const token = extractBearerToken(req);
+  const session = token ? verifyDeltaSession(token) : null;
+  if (!session) {
+    res.status(401).json({ error: 'Verified Delta session required.' });
+    return;
+  }
+  const { session: analyticsSession, created } = ensureDeltaSessionRecord(session.did);
+  if (!created) {
+    analyticsSession.pageViews = Math.min(100000, analyticsSession.pageViews + 1);
+    analyticsSession.updatedAtIso = new Date().toISOString();
+  }
+  saveDeltaInteractionsToDisk();
+  res.json({ ok: true, pageViews: analyticsSession.pageViews });
+}
+
+function handleDeltaAnalyticsContentView(req: Request, res: Response): void {
+  const token = extractBearerToken(req);
+  const session = token ? verifyDeltaSession(token) : null;
+  if (!session) {
+    res.status(401).json({ error: 'Verified Delta session required.' });
+    return;
+  }
+  const body = (req.body || {}) as Record<string, unknown>;
+  const contentType = typeof body.contentType === 'string' ? body.contentType.trim() : '';
+  const contentId = typeof body.contentId === 'string' ? body.contentId.trim() : '';
+  if (!VALID_COMMENT_CONTENT_TYPES.has(contentType as DeltaCommentContentType) || !isSafeInteractionId(contentId)) {
+    res.status(400).json({ error: 'Invalid contentType or contentId.' });
+    return;
+  }
+  const typedType = contentType as DeltaCommentContentType;
+  const key = `delta_${session.did}_${typedType}_${contentId}`;
+  if (deltaContentViewsByKey.has(key)) {
+    res.json({ recorded: false, alreadyViewed: true });
+    return;
+  }
+  const nowIso = new Date().toISOString();
+  deltaContentViewsByKey.set(key, {
+    id: key,
+    userId: `delta_${session.did}`,
+    did: session.did,
+    contentId,
+    contentType: typedType,
+    createdAtIso: nowIso,
+  });
+  if (deltaContentViewsByKey.size > MAX_CONTENT_VIEW_RECORDS) {
+    const oldestKey = Array.from(deltaContentViewsByKey.entries()).sort((a, b) =>
+      a[1].createdAtIso.localeCompare(b[1].createdAtIso)
+    )[0]?.[0];
+    if (oldestKey) deltaContentViewsByKey.delete(oldestKey);
+  }
+  const { session: analyticsSession } = ensureDeltaSessionRecord(session.did);
+  analyticsSession.contentViews = Math.min(100000, analyticsSession.contentViews + 1);
+  analyticsSession.updatedAtIso = nowIso;
+  saveDeltaInteractionsToDisk();
+  res.json({ recorded: true, alreadyViewed: false });
+}
+
+function handleDeltaAnalyticsWatch(req: Request, res: Response): void {
+  const token = extractBearerToken(req);
+  const session = token ? verifyDeltaSession(token) : null;
+  if (!session) {
+    res.status(401).json({ error: 'Verified Delta session required.' });
+    return;
+  }
+  const body = (req.body || {}) as Record<string, unknown>;
+  const rawSeconds = Number(body.deltaSeconds);
+  const clamped = Number.isFinite(rawSeconds) ? Math.max(0, Math.min(3600, Math.round(rawSeconds))) : 0;
+  if (clamped === 0) {
+    res.json({ ok: true, addedSeconds: 0 });
+    return;
+  }
+  const { session: analyticsSession } = ensureDeltaSessionRecord(session.did);
+  analyticsSession.watchSeconds = Math.min(10000000, analyticsSession.watchSeconds + clamped);
+  analyticsSession.updatedAtIso = new Date().toISOString();
+  saveDeltaInteractionsToDisk();
+  res.json({ ok: true, addedSeconds: clamped, watchSeconds: analyticsSession.watchSeconds });
+}
+
+function handleDeltaAnalyticsSearch(req: Request, res: Response): void {
+  const token = extractBearerToken(req);
+  const session = token ? verifyDeltaSession(token) : null;
+  if (!session) {
+    res.status(401).json({ error: 'Verified Delta session required.' });
+    return;
+  }
+  const body = (req.body || {}) as Record<string, unknown>;
+  const queryText = typeof body.query === 'string' ? body.query.trim().slice(0, 120) : '';
+  if (!queryText) {
+    res.status(400).json({ error: 'Search query is required.' });
+    return;
+  }
+  const rawResults = Number(body.resultsCount);
+  const resultsCount = Number.isFinite(rawResults)
+    ? Math.max(0, Math.min(100000, Math.round(rawResults)))
+    : 0;
+  const now = new Date();
+  const { dateKey } = getServerDateKeys(now);
+  deltaSearchLogs.push({
+    id: `dsrch_${now.getTime()}_${crypto.randomBytes(4).toString('hex')}`,
+    userId: `delta_${session.did}`,
+    did: session.did,
+    query: queryText,
+    resultsCount,
+    dateKey,
+    createdAtIso: now.toISOString(),
+  });
+  if (deltaSearchLogs.length > MAX_ANALYTICS_SEARCH_LOGS) {
+    deltaSearchLogs.splice(0, deltaSearchLogs.length - MAX_ANALYTICS_SEARCH_LOGS);
+  }
+  saveDeltaInteractionsToDisk();
+  res.json({ ok: true });
+}
+
+async function handleAdminDeltaAnalytics(req: Request, res: Response): Promise<void> {
+  const token = extractBearerToken(req);
+  if (!token) {
+    res.status(401).json({ error: 'Administrator authentication is required.' });
+    return;
+  }
+  let authorized = false;
+  const deltaSession = verifyDeltaSession(token);
+  if (deltaSession) {
+    authorized =
+      deltaSession.did === DELTA_SUPER_ADMIN_DID && deltaSession.isSuperAdmin === true;
+  } else {
+    authorized = await verifyFirebaseSuperAdminToken(token);
+  }
+  if (!authorized) {
+    res.status(403).json({ error: 'Forbidden: Super Admin authorization required.' });
+    return;
+  }
+
+  const users = Array.from(deltaRecordsByDid.values())
+    .map((r) => ({
+      did: r.did,
+      uid: r.uid,
+      username: r.username,
+      cCode: r.cCode,
+      roles: r.roles,
+      accCanisterId: r.accCanisterId,
+      appId: r.appId,
+      authStatus: r.authStatus,
+      authSource: r.authSource,
+      isSuperAdmin: r.did === DELTA_SUPER_ADMIN_DID,
+      firstAuthenticatedAt: r.firstAuthenticatedAt,
+      lastAuthenticatedAt: r.lastAuthenticatedAt,
+      authCount: r.authCount,
+    }))
+    .sort((a, b) => b.lastAuthenticatedAt.localeCompare(a.lastAuthenticatedAt));
+
+  const viewCountsByKey: Record<string, number> = {};
+  for (const view of deltaContentViewsByKey.values()) {
+    const k = `${view.contentType}_${view.contentId}`;
+    viewCountsByKey[k] = (viewCountsByKey[k] || 0) + 1;
+  }
+
+  const sessions = Array.from(deltaAnalyticsSessionsById.values()).sort((a, b) =>
+    b.updatedAtIso.localeCompare(a.updatedAtIso)
+  );
+  const contentViews = Array.from(deltaContentViewsByKey.values()).sort((a, b) =>
+    b.createdAtIso.localeCompare(a.createdAtIso)
+  );
+  const searchLogs = [...deltaSearchLogs].sort((a, b) =>
+    b.createdAtIso.localeCompare(a.createdAtIso)
+  );
+
+  res.json({ users, sessions, searchLogs, contentViews, viewCountsByKey });
+}
+
 async function handleAdminDeltaUsers(req: Request, res: Response): Promise<void> {
   const token = extractBearerToken(req);
   if (!token) {
@@ -2503,12 +3085,48 @@ async function startServer(): Promise<void> {
     handleDeleteDeltaNotification(req, res);
   });
 
+  app.get('/api/delta/mylist', (req, res) => {
+    handleGetDeltaMyList(req, res);
+  });
+
+  app.post('/api/delta/mylist', (req, res) => {
+    handleAddDeltaMyList(req, res);
+  });
+
+  app.delete('/api/delta/mylist/:contentType/:contentId', (req, res) => {
+    handleRemoveDeltaMyList(req, res);
+  });
+
+  app.post('/api/delta/analytics/session', (req, res) => {
+    handleDeltaAnalyticsSession(req, res);
+  });
+
+  app.post('/api/delta/analytics/page-view', (req, res) => {
+    handleDeltaAnalyticsPageView(req, res);
+  });
+
+  app.post('/api/delta/analytics/content-view', (req, res) => {
+    handleDeltaAnalyticsContentView(req, res);
+  });
+
+  app.post('/api/delta/analytics/watch', (req, res) => {
+    handleDeltaAnalyticsWatch(req, res);
+  });
+
+  app.post('/api/delta/analytics/search', (req, res) => {
+    handleDeltaAnalyticsSearch(req, res);
+  });
+
   app.get('/api/admin/delta-users', (req, res) => {
     void handleAdminDeltaUsers(req, res);
   });
 
   app.get('/api/admin/delta-comments', (req, res) => {
     void handleAdminGetAllDeltaComments(req, res);
+  });
+
+  app.get('/api/admin/delta-analytics', (req, res) => {
+    void handleAdminDeltaAnalytics(req, res);
   });
 
   app.post('/api/translate-article', (req, res) => {

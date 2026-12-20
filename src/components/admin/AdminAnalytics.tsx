@@ -21,6 +21,7 @@ import type {
   AnalyticsSearchLog,
   AnalyticsSession,
   ContentViewRecord,
+  DeltaAnalyticsPayload,
   Episode,
   Movie,
   NewsArticle,
@@ -34,6 +35,7 @@ interface AdminAnalyticsProps {
   sessions: AnalyticsSession[];
   searchLogs: AnalyticsSearchLog[];
   contentViews: ContentViewRecord[];
+  deltaAnalytics?: DeltaAnalyticsPayload | null;
   users: UserProfile[];
   movies: Movie[];
   series: Series[];
@@ -78,6 +80,7 @@ export const AdminAnalytics: React.FC<AdminAnalyticsProps> = ({
   sessions,
   searchLogs,
   contentViews,
+  deltaAnalytics = null,
   users,
   movies,
   series,
@@ -110,6 +113,70 @@ export const AdminAnalytics: React.FC<AdminAnalyticsProps> = ({
     fontSize: '12px',
   };
 
+  const mergedSessions = useMemo<AnalyticsSession[]>(() => {
+    const existingIds = new Set(sessions.map((s) => s.id));
+    const deltaSessions: AnalyticsSession[] = (deltaAnalytics?.sessions || [])
+      .filter((ds) => !existingIds.has(ds.id))
+      .map((ds) => {
+        const createdMs = Date.parse(ds.createdAtIso || '');
+        const createdDate = Number.isFinite(createdMs) ? new Date(createdMs) : new Date();
+        return {
+          id: ds.id,
+          userId: ds.userId || `delta_${ds.did}`,
+          visitorId: ds.visitorId || `dv_${ds.did}`,
+          dateKey: ds.dateKey,
+          monthKey: ds.monthKey,
+          yearKey: ds.yearKey,
+          deviceCategory: ds.deviceCategory,
+          isNewUser: Boolean(ds.isNewUser),
+          pageViews: ds.pageViews || 0,
+          contentViews: ds.contentViews || 0,
+          watchSeconds: ds.watchSeconds || 0,
+          createdAt: { toDate: () => createdDate } as unknown as AnalyticsSession['createdAt'],
+        };
+      });
+    return [...sessions, ...deltaSessions];
+  }, [deltaAnalytics?.sessions, sessions]);
+
+  const mergedSearchLogs = useMemo<AnalyticsSearchLog[]>(() => {
+    const existingIds = new Set(searchLogs.map((l) => l.id));
+    const deltaLogs: AnalyticsSearchLog[] = (deltaAnalytics?.searchLogs || [])
+      .filter((dl) => !existingIds.has(dl.id))
+      .map((dl) => ({
+        id: dl.id,
+        userId: dl.userId || `delta_${dl.did}`,
+        query: dl.query,
+        resultsCount: dl.resultsCount || 0,
+        dateKey: dl.dateKey,
+      }));
+    return [...searchLogs, ...deltaLogs];
+  }, [deltaAnalytics?.searchLogs, searchLogs]);
+
+  const mergedContentViews = useMemo<ContentViewRecord[]>(() => {
+    const existingIds = new Set(contentViews.map((cv) => cv.id));
+    const deltaViews: ContentViewRecord[] = (deltaAnalytics?.contentViews || [])
+      .filter((dv) => !existingIds.has(dv.id))
+      .map((dv) => ({
+        id: dv.id,
+        userId: dv.userId || `delta_${dv.did}`,
+        contentId: dv.contentId,
+        contentType: dv.contentType,
+      }));
+    return [...contentViews, ...deltaViews];
+  }, [contentViews, deltaAnalytics?.contentViews]);
+
+  const totalUniqueUsersCount = useMemo(() => {
+    const uidSet = new Set(users.map((u) => u.uid));
+    (deltaAnalytics?.users || []).forEach((du) => {
+      uidSet.add(`delta_${du.did}`);
+    });
+    return uidSet.size;
+  }, [deltaAnalytics?.users, users]);
+
+  const deltaUsersCount = deltaAnalytics?.users?.length || 0;
+  const deltaSessionsCount = deltaAnalytics?.sessions?.length || 0;
+  const deltaViewsCount = deltaAnalytics?.contentViews?.length || 0;
+
   const summary = useMemo(() => {
     const now = new Date();
     const { dateKey: todayKey, yearKey } = getTodayKeys();
@@ -135,10 +202,10 @@ export const AdminAnalytics: React.FC<AdminAnalyticsProps> = ({
     const activeSet = (list: AnalyticsSession[]) => new Set(list.map((s) => s.userId || s.visitorId)).size;
     const visitorSet = (list: AnalyticsSession[]) => new Set(list.map((s) => s.visitorId || s.userId)).size;
 
-    const todaySessions = sessions.filter((s) => s.dateKey === todayKey);
-    const weekSessions = sessions.filter((s) => last7Keys.has(s.dateKey));
-    const monthSessions = sessions.filter((s) => last30Keys.has(s.dateKey));
-    const yearSessions = sessions.filter((s) => s.yearKey === yearKey || last12Months.includes(s.monthKey));
+    const todaySessions = mergedSessions.filter((s) => s.dateKey === todayKey);
+    const weekSessions = mergedSessions.filter((s) => last7Keys.has(s.dateKey));
+    const monthSessions = mergedSessions.filter((s) => last30Keys.has(s.dateKey));
+    const yearSessions = mergedSessions.filter((s) => s.yearKey === yearKey || last12Months.includes(s.monthKey));
 
     const scoped =
       period === 'daily'
@@ -181,7 +248,7 @@ export const AdminAnalytics: React.FC<AdminAnalyticsProps> = ({
       });
     } else if (period === 'weekly') {
       chartData = Array.from(last7Keys).map((dk) => {
-        const bucket = sessions.filter((s) => s.dateKey === dk);
+        const bucket = mergedSessions.filter((s) => s.dateKey === dk);
         return {
           label: shortDateLabel(dk),
           activeUsers: activeSet(bucket),
@@ -192,7 +259,7 @@ export const AdminAnalytics: React.FC<AdminAnalyticsProps> = ({
       });
     } else if (period === 'monthly') {
       chartData = Array.from(last30Keys).map((dk) => {
-        const bucket = sessions.filter((s) => s.dateKey === dk);
+        const bucket = mergedSessions.filter((s) => s.dateKey === dk);
         return {
           label: shortDateLabel(dk),
           activeUsers: activeSet(bucket),
@@ -203,7 +270,7 @@ export const AdminAnalytics: React.FC<AdminAnalyticsProps> = ({
       });
     } else {
       chartData = last12Months.map((mk) => {
-        const bucket = sessions.filter((s) => s.monthKey === mk);
+        const bucket = mergedSessions.filter((s) => s.monthKey === mk);
         return {
           label: shortMonthLabel(mk),
           activeUsers: activeSet(bucket),
@@ -227,7 +294,7 @@ export const AdminAnalytics: React.FC<AdminAnalyticsProps> = ({
 
     // Search aggregation
     const searchMap = new Map<string, { query: string; count: number; avgResults: number; totalResults: number }>();
-    searchLogs.forEach((log) => {
+    mergedSearchLogs.forEach((log) => {
       const q = (log.query || '').trim().toLowerCase();
       if (!q) return;
       const existing = searchMap.get(q) || { query: log.query.trim(), count: 0, avgResults: 0, totalResults: 0 };
@@ -274,7 +341,7 @@ export const AdminAnalytics: React.FC<AdminAnalyticsProps> = ({
 
     // Verified unique view breakdown (newly tracked /contentViews vs preserved total viewsCount)
     const uniqueRecordCounts = { movie: 0, series: 0, episode: 0, video: 0, news: 0 };
-    contentViews.forEach((cv) => {
+    mergedContentViews.forEach((cv) => {
       if (cv.contentType === 'movie') uniqueRecordCounts.movie++;
       else if (cv.contentType === 'series') uniqueRecordCounts.series++;
       else if (cv.contentType === 'episode') uniqueRecordCounts.episode++;
@@ -376,7 +443,7 @@ export const AdminAnalytics: React.FC<AdminAnalyticsProps> = ({
       topVideos: [...videos].sort((a, b) => b.viewsCount - a.viewsCount).slice(0, 5),
       topNews: [...news].sort((a, b) => b.viewsCount - a.viewsCount).slice(0, 5),
     };
-  }, [contentViews, episodes, movies, news, period, searchLogs, series, sessions, videos]);
+  }, [episodes, mergedContentViews, mergedSearchLogs, mergedSessions, movies, news, period, series, videos]);
 
   const episodeAnalytics = useMemo(() => {
     const seriesMap = new Map(series.map((s) => [s.id, s]));
@@ -480,7 +547,10 @@ export const AdminAnalytics: React.FC<AdminAnalyticsProps> = ({
         <div>
           <h2 className="font-display text-2xl font-bold">{t('admin.analytics')}</h2>
           <p className="text-xs text-[#3A5448] dark:text-[#B3B3B3] mt-0.5">
-            Live deduplicated telemetry aggregated strictly from Cloud Firestore records.
+            Live deduplicated telemetry aggregated from Cloud Firestore
+            {deltaAnalytics
+              ? ` and Delta Mini App (${formatNumber(deltaUsersCount)} users, ${formatNumber(deltaSessionsCount)} sessions, ${formatNumber(deltaViewsCount)} unique views).`
+              : ' records.'}
           </p>
         </div>
         <div className="inline-flex p-1 rounded-lg bg-[#F4F6F5] dark:bg-[#181818] border border-[#DDE4E0] dark:border-[#2A2A2A] self-start">
@@ -509,7 +579,7 @@ export const AdminAnalytics: React.FC<AdminAnalyticsProps> = ({
       {/* Period KPI Cards */}
       <div className="grid grid-cols-2 lg:grid-cols-3 xl:grid-cols-6 gap-3.5">
         {[
-          { label: t('admin.totalUsers'), value: formatNumber(users.length), icon: Users },
+          { label: t('admin.totalUsers'), value: formatNumber(totalUniqueUsersCount), icon: Users },
           { label: 'Unique Active', value: formatNumber(summary.uniqueUsers), icon: Activity },
           { label: 'Unique Visitors', value: formatNumber(summary.uniqueVisitors), icon: Eye },
           { label: 'New Signups', value: formatNumber(summary.newUsers), icon: UserPlus },

@@ -49,12 +49,16 @@ import {
 } from './services/firestoreService';
 import { seedStarterCatalog } from './services/seedService';
 import {
+  addDeltaMyListItem,
   clearAllDeltaNotifications,
   deleteDeltaNotification,
   fetchDeltaCloudLikeCounts,
   fetchDeltaCloudLikedKeys,
+  fetchDeltaMyList,
   fetchDeltaNotificationState,
   markDeltaNotificationsRead,
+  recordDeltaPageView,
+  removeDeltaMyListItem,
   restoreDeltaNotification,
 } from './services/deltaAuthService';
 import { initialConnectionPromise, testConnection } from './lib/firebase';
@@ -618,10 +622,12 @@ const AppShell: React.FC = () => {
       let active = true;
       setLikedIds(new Set());
       void Promise.all([
+        fetchDeltaMyList(deltaSessionToken).catch(() => []),
         fetchDeltaCloudLikedKeys(deltaSessionToken).catch(() => new Set<string>()),
         fetchDeltaNotificationState(deltaSessionToken).catch(() => null),
-      ]).then(([lk, notifState]) => {
+      ]).then(([ml, lk, notifState]) => {
         if (!active) return;
+        setMyList(ml);
         setLikedIds(lk);
         if (notifState) {
           setReadNotificationIds(new Set(notifState.readIds));
@@ -672,17 +678,44 @@ const AppShell: React.FC = () => {
     }
     if (user) {
       void recordPageView();
+    } else if (deltaSessionToken && isCloudSessionReady) {
+      void recordDeltaPageView(deltaSessionToken);
     }
-  }, [route, user]);
+  }, [deltaSessionToken, isCloudSessionReady, route, user]);
 
   const handleToggleList = useCallback(
     async (item: Omit<MyListItem, 'id' | 'userId' | 'addedAt'>) => {
-      if (!user) {
+      if (!isCloudSessionReady) {
         setAuthModalOpen(true);
         return;
       }
       const key = `${item.contentType}_${item.contentId}`;
       const exists = myList.some((i) => `${i.contentType}_${i.contentId}` === key);
+      if (!user && deltaSessionToken) {
+        const ownerId = effectiveLikeOwnerId || 'delta_user';
+        try {
+          if (exists) {
+            setMyList((prev) => prev.filter((i) => `${i.contentType}_${i.contentId}` !== key));
+            await removeDeltaMyListItem(deltaSessionToken, item.contentType, item.contentId);
+            notify(`Removed "${item.title}" from ${t('nav.myList')}.`);
+          } else {
+            const optimistic: MyListItem = { ...item, id: key, userId: ownerId, addedAt: null };
+            setMyList((prev) => [optimistic, ...prev.filter((i) => `${i.contentType}_${i.contentId}` !== key)]);
+            const saved = await addDeltaMyListItem(deltaSessionToken, item);
+            setMyList((prev) => [saved, ...prev.filter((i) => `${i.contentType}_${i.contentId}` !== key)]);
+            notify(`Saved "${item.title}" to ${t('nav.myList')}.`);
+          }
+        } catch (err) {
+          notify(err instanceof Error ? err.message : t('error.generic'));
+          const fresh = await fetchDeltaMyList(deltaSessionToken).catch(() => []);
+          setMyList(fresh);
+        }
+        return;
+      }
+      if (!user) {
+        setAuthModalOpen(true);
+        return;
+      }
       try {
         if (exists) {
           setMyList((prev) => prev.filter((i) => `${i.contentType}_${i.contentId}` !== key));
@@ -690,7 +723,7 @@ const AppShell: React.FC = () => {
           notify(`Removed "${item.title}" from ${t('nav.myList')}.`);
         } else {
           const optimistic: MyListItem = { ...item, id: key, userId: user.uid, addedAt: null };
-          setMyList((prev) => [optimistic, ...prev]);
+          setMyList((prev) => [optimistic, ...prev.filter((i) => `${i.contentType}_${i.contentId}` !== key)]);
           await addToMyList(item);
           notify(`Saved "${item.title}" to ${t('nav.myList')}.`);
         }
@@ -700,14 +733,26 @@ const AppShell: React.FC = () => {
         setMyList(fresh);
       }
     },
-    [myList, notify, t, user]
+    [deltaSessionToken, effectiveLikeOwnerId, isCloudSessionReady, myList, notify, t, user]
   );
 
   const handleRemoveFromList = useCallback(
     async (contentType: 'movie' | 'series' | 'video', contentId: string, title?: string): Promise<void> => {
-      if (!user) return;
+      if (!isCloudSessionReady) return;
       const key = `${contentType}_${contentId}`;
       setMyList((prev) => prev.filter((i) => `${i.contentType}_${i.contentId}` !== key));
+      if (!user && deltaSessionToken) {
+        try {
+          await removeDeltaMyListItem(deltaSessionToken, contentType, contentId);
+          notify(title ? `Removed "${title}" from ${t('nav.myList')}.` : `Removed from ${t('nav.myList')}.`);
+        } catch (err) {
+          notify(err instanceof Error ? err.message : t('error.generic'));
+          const fresh = await fetchDeltaMyList(deltaSessionToken).catch(() => []);
+          setMyList(fresh);
+        }
+        return;
+      }
+      if (!user) return;
       try {
         await removeFromMyList(contentType, contentId);
         notify(title ? `Removed "${title}" from ${t('nav.myList')}.` : `Removed from ${t('nav.myList')}.`);
@@ -717,7 +762,7 @@ const AppShell: React.FC = () => {
         setMyList(fresh);
       }
     },
-    [notify, t, user]
+    [deltaSessionToken, isCloudSessionReady, notify, t, user]
   );
 
   const handleLikeChanged = useCallback((likeKey: string, liked: boolean) => {

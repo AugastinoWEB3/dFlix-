@@ -1,6 +1,7 @@
 import { useEffect, useRef } from 'react';
 import { useAuth } from '../context/AuthContext';
 import { recordContentView, type RecordContentViewResult } from '../services/firestoreService';
+import { recordDeltaContentView } from '../services/deltaAuthService';
 import type { TrackedContentViewType } from '../types';
 
 interface UseUniqueContentViewOptions {
@@ -28,9 +29,17 @@ export function useUniqueContentView({
   isPublished,
   onViewSynced,
 }: UseUniqueContentViewOptions): void {
-  const { user, authReady } = useAuth();
+  const { user, authReady, isDeltaVerifiedFirebase, isDeltaEnv, deltaUser, deltaSessionToken } = useAuth();
   const uid = user?.uid;
-  const emailVerified = Boolean(user?.emailVerified);
+  const firebaseVerified = Boolean(user && (user.emailVerified || isDeltaVerifiedFirebase));
+  const deltaBridgeVerified = Boolean(
+    !user && isDeltaEnv && deltaUser?.verified && deltaUser.did && deltaSessionToken
+  );
+  const viewerKey = firebaseVerified
+    ? uid
+    : deltaBridgeVerified
+      ? `delta_${deltaUser?.did}`
+      : undefined;
   const seriesId = extra?.seriesId;
   const seasonId = extra?.seasonId;
 
@@ -40,14 +49,14 @@ export function useUniqueContentView({
   const syncedKeyRef = useRef<string | null>(null);
 
   useEffect(() => {
-    if (!authReady || !isLoaded || !isPublished || !contentId || !uid || !emailVerified) {
+    if (!authReady || !isLoaded || !isPublished || !contentId || !viewerKey) {
       return;
     }
     if (contentType === 'episode' && (!seriesId || !seasonId)) {
       return;
     }
 
-    const attemptKey = `${uid}_${contentType}_${contentId}`;
+    const attemptKey = `${viewerKey}_${contentType}_${contentId}`;
     if (syncedKeyRef.current === attemptKey) {
       return;
     }
@@ -74,16 +83,25 @@ export function useUniqueContentView({
         if (typeof document !== 'undefined' && document.visibilityState !== 'visible') {
           return;
         }
-        const extraArgs = seriesId || seasonId ? { seriesId, seasonId } : undefined;
-        void recordContentView(contentType, contentId, extraArgs).then((res) => {
-          if (cancelled) return;
-          if (res.recorded || res.alreadyViewed) {
-            syncedKeyRef.current = attemptKey;
-          }
-          if (res.viewsCount !== undefined) {
-            onViewSyncedRef.current?.(res);
-          }
-        });
+        if (firebaseVerified) {
+          const extraArgs = seriesId || seasonId ? { seriesId, seasonId } : undefined;
+          void recordContentView(contentType, contentId, extraArgs).then((res) => {
+            if (cancelled) return;
+            if (res.recorded || res.alreadyViewed) {
+              syncedKeyRef.current = attemptKey;
+            }
+            if (res.viewsCount !== undefined) {
+              onViewSyncedRef.current?.(res);
+            }
+          });
+        } else if (deltaBridgeVerified && deltaSessionToken) {
+          void recordDeltaContentView(deltaSessionToken, contentType, contentId).then((res) => {
+            if (cancelled) return;
+            if (res.recorded || res.alreadyViewed) {
+              syncedKeyRef.current = attemptKey;
+            }
+          });
+        }
       }, CONTINUOUS_VISIBLE_MS);
     };
 
@@ -107,5 +125,18 @@ export function useUniqueContentView({
         document.removeEventListener('visibilitychange', handleVisibilityChange);
       }
     };
-  }, [contentId, contentType, emailVerified, isLoaded, isPublished, seasonId, seriesId, uid]);
+  }, [
+    authReady,
+    contentId,
+    contentType,
+    deltaBridgeVerified,
+    deltaSessionToken,
+    firebaseVerified,
+    isLoaded,
+    isPublished,
+    seasonId,
+    seriesId,
+    viewerKey,
+  ]);
 }
+

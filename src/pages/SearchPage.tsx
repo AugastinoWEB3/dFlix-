@@ -7,6 +7,7 @@ import {
   fetchSearchHistory,
   recordSearchQuery,
 } from '../services/firestoreService';
+import { recordDeltaSearchQuery } from '../services/deltaAuthService';
 import { useAuth } from '../context/AuthContext';
 import { useI18n } from '../i18n/i18nContext';
 import type { AppRoute, Episode, GenreItem, Movie, NewsArticle, Series, VideoItem } from '../types';
@@ -32,7 +33,7 @@ export const SearchPage: React.FC<SearchPageProps> = ({
   genres,
   onNavigate,
 }) => {
-  const { user } = useAuth();
+  const { user, deltaUser, deltaSessionToken } = useAuth();
   const { t, formatDate } = useI18n();
   const [queryText, setQueryText] = useState(initialQuery);
   const [scope, setScope] = useState<'all' | 'movies' | 'series' | 'episodes' | 'videos' | 'news'>('all');
@@ -172,6 +173,9 @@ export const SearchPage: React.FC<SearchPageProps> = ({
     if (user) {
       void recordSearchQuery(clean, totalMatches);
     } else {
+      if (deltaSessionToken && deltaUser?.verified) {
+        void recordDeltaSearchQuery(deltaSessionToken, clean, totalMatches);
+      }
       try {
         localStorage.setItem(LOCAL_SEARCH_KEY, JSON.stringify(updated));
       } catch {

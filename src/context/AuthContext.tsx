@@ -9,9 +9,10 @@ import {
   handleFirestoreError,
   OperationType,
 } from '../lib/firebase';
-import { clampString, safeAvatarUrl, safeUrl } from '../lib/sanitize';
+import { clampString, detectDeviceCategory, safeAvatarUrl, safeUrl } from '../lib/sanitize';
 import { ensureAnalyticsSession } from '../services/firestoreService';
 import {
+  ensureDeltaAnalyticsSession,
   fetchDeltaAccountInfo,
   fetchDeltaNotificationState,
   fetchDeltaProfileByDid,
@@ -87,6 +88,8 @@ interface AuthContextValue {
   deltaSessionToken: string | null;
   cloudBridgeMode: DeltaCloudBridgeMode;
   isCloudSessionReady: boolean;
+  isDeltaVerifiedFirebase: boolean;
+  canQueryAdminFirestore: boolean;
   isDeltaSuperAdmin: boolean;
   canAccessAdminStudio: boolean;
   effectiveDisplayName: string;
@@ -126,6 +129,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [deltaAuthAttempted, setDeltaAuthAttempted] = useState(false);
   const [deltaSessionToken, setDeltaSessionToken] = useState<string | null>(null);
   const [cloudBridgeMode, setCloudBridgeMode] = useState<DeltaCloudBridgeMode>('none');
+  const [isDeltaVerifiedFirebase, setIsDeltaVerifiedFirebase] = useState(false);
+  const [hasFirebaseDeltaSuperAdminClaim, setHasFirebaseDeltaSuperAdminClaim] = useState(false);
   const [deltaProfileLoading, setDeltaProfileLoading] = useState(false);
   const [deltaNotificationPrefs, setDeltaNotificationPrefs] = useState<
     Pick<DeltaNotificationState, 'notificationsEnabled' | 'emailUpdatesEnabled' | 'notificationPreferences'>
@@ -188,11 +193,16 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       const ref = doc(db, 'users', fbUser.uid);
       let isNewUser = false;
       let isDeltaVerifiedFb = false;
+      let isDeltaSuperAdminClaim = false;
       try {
         if (!fbUser.emailVerified) {
           const tokenRes = await fbUser.getIdTokenResult().catch(() => null);
-          isDeltaVerifiedFb = tokenRes?.claims?.deltaVerified === true;
+          isDeltaVerifiedFb =
+            tokenRes?.claims?.deltaVerified === true && typeof tokenRes?.claims?.deltaDid === 'string';
+          isDeltaSuperAdminClaim = isDeltaVerifiedFb && tokenRes?.claims?.deltaSuperAdmin === true;
         }
+        setIsDeltaVerifiedFirebase(isDeltaVerifiedFb);
+        setHasFirebaseDeltaSuperAdminClaim(isDeltaSuperAdminClaim);
         const canWriteUserDoc = fbUser.emailVerified || isDeltaVerifiedFb;
         const snap = await getDoc(ref);
         if (snap.exists()) {
@@ -268,7 +278,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         }
         const role = await resolveAdminRole(fbUser);
         setAdminRole(role);
-        if (fbUser.emailVerified) {
+        if (fbUser.emailVerified || isDeltaVerifiedFb) {
           await ensureAnalyticsSession(fbUser.uid, isNewUser);
         }
       } catch (err) {
@@ -290,6 +300,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       } else {
         setProfile(null);
         setAdminRole(null);
+        setIsDeltaVerifiedFirebase(false);
+        setHasFirebaseDeltaSuperAdminClaim(false);
       }
       setAuthReady(true);
     });
@@ -402,6 +414,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           fetchDeltaProfileByDid(result.user.did),
           fetchDeltaNotificationState(result.sessionToken),
         ]);
+        void ensureDeltaAnalyticsSession(result.sessionToken, detectDeviceCategory());
         setDeltaProfileLoading(false);
 
         // Guard against stale async result if user switched accounts or logged out
@@ -554,6 +567,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
     setProfile(null);
     setAdminRole(null);
+    setIsDeltaVerifiedFirebase(false);
+    setHasFirebaseDeltaSuperAdminClaim(false);
   }, []);
 
   const updateProfilePreferences = useCallback(
@@ -722,6 +737,17 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       ? 'super_admin'
       : null
     : adminRole;
+  // Strictly reflects whether the CURRENT Firebase Auth token actually satisfies Firestore admin rules.
+  // Prevents Delta Render-bridge Super Admins (without a Firebase admin claim) from issuing rejected
+  // draft-including Firestore queries that would wipe out published seasons/episodes.
+  const canQueryAdminFirestore = Boolean(
+    user &&
+      ((user.emailVerified &&
+        (adminRole === 'super_admin' ||
+          adminRole === 'content_admin' ||
+          adminRole === 'analytics_admin')) ||
+        hasFirebaseDeltaSuperAdminClaim)
+  );
   const effectiveDisplayName = isDeltaEnv
     ? deltaUser?.username || profile?.displayName || user?.displayName || 'Delta Member'
     : profile?.displayName || user?.displayName || 'Member';
@@ -767,6 +793,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       deltaSessionToken,
       cloudBridgeMode,
       isCloudSessionReady,
+      isDeltaVerifiedFirebase,
+      canQueryAdminFirestore,
       isDeltaSuperAdmin,
       canAccessAdminStudio: effectiveIsAnalyticsAdmin,
       effectiveDisplayName,
@@ -788,6 +816,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     [
       authError,
       authReady,
+      canQueryAdminFirestore,
       cloudBridgeMode,
       deltaAuthAttempted,
       deltaAuthError,
@@ -811,6 +840,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       isCloudSessionReady,
       isDeltaEnv,
       isDeltaSuperAdmin,
+      isDeltaVerifiedFirebase,
       isSigningIn,
       logout,
       profile,

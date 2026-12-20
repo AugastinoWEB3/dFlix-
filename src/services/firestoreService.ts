@@ -1097,7 +1097,7 @@ export async function addToMyList(item: Omit<MyListItem, 'id' | 'userId' | 'adde
 
 export async function removeFromMyList(contentType: 'movie' | 'series' | 'video', contentId: string): Promise<void> {
   const uid = requireUid();
-  if (!auth.currentUser?.emailVerified) {
+  if (!(await isVerifiedFirebaseSession())) {
     throw new Error('Verified account required to update My List.');
   }
   const docId = `${contentType}_${contentId}`;
@@ -1129,7 +1129,7 @@ export async function saveWatchProgress(
   input: Omit<WatchHistoryItem, 'id' | 'userId' | 'updatedAt'>
 ): Promise<void> {
   const uid = auth.currentUser?.uid;
-  if (!uid || !auth.currentUser?.emailVerified) return;
+  if (!uid || !(await isVerifiedFirebaseSession())) return;
   const docId =
     input.contentType === 'episode'
       ? `episode_${input.seriesId}_${input.contentId}`
@@ -1399,7 +1399,7 @@ export async function recordSearchQuery(searchText: string, resultsCount: number
   const uid = auth.currentUser?.uid;
   const clean = clampString(searchText, 120);
   if (!clean) return;
-  if (!uid || !auth.currentUser?.emailVerified) return;
+  if (!uid || !(await isVerifiedFirebaseSession())) return;
 
   try {
     const id = generateDocId('srch');
@@ -1733,7 +1733,7 @@ export function getOrCreateSessionId(uid: string): string {
 }
 
 export async function ensureAnalyticsSession(uid: string, isNewUser: boolean): Promise<string | null> {
-  if (!auth.currentUser?.emailVerified) return null;
+  if (!(await isVerifiedFirebaseSession())) return null;
   const sessionId = getOrCreateSessionId(uid);
   const { dateKey, monthKey, yearKey } = getTodayKeys();
   const ref = doc(db, 'analyticsSessions', sessionId);
@@ -1762,7 +1762,7 @@ export async function ensureAnalyticsSession(uid: string, isNewUser: boolean): P
 
 export async function recordPageView(): Promise<void> {
   const uid = auth.currentUser?.uid;
-  if (!uid || !auth.currentUser?.emailVerified) return;
+  if (!uid || !(await isVerifiedFirebaseSession())) return;
   const sessionId = getOrCreateSessionId(uid);
   try {
     await updateDoc(doc(db, 'analyticsSessions', sessionId), {
@@ -1910,7 +1910,7 @@ export async function recordContentView(
   await waitForPendingViewsReset();
 
   const uid = auth.currentUser?.uid;
-  if (!uid || !auth.currentUser?.emailVerified) {
+  if (!uid || !(await isVerifiedFirebaseSession())) {
     return { recorded: false, alreadyViewed: false };
   }
   if (!contentId || !/^[a-zA-Z0-9_-]{1,128}$/.test(contentId)) {
@@ -2016,7 +2016,7 @@ export async function recordWatchTelemetry(
   extra?: { seriesId?: string; seasonId?: string }
 ): Promise<void> {
   const uid = auth.currentUser?.uid;
-  if (!uid || !auth.currentUser?.emailVerified) return;
+  if (!uid || !(await isVerifiedFirebaseSession())) return;
   const clamped = Math.max(0, Math.min(3600, Math.round(deltaSeconds)));
   if (clamped === 0 && !completedNow) return;
   try {
