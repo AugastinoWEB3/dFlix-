@@ -76,6 +76,35 @@ export function resolveBackendApiBaseUrl(): string {
   return '';
 }
 
+const DELTA_EXPLICIT_SIGNOUT_STORAGE_KEY = 'dflix_delta_explicit_signout';
+const DELTA_CSRF_HEADER_NAME = 'X-Requested-With';
+const DELTA_CSRF_HEADER_VALUE = 'dFlix-Delta-MiniApp';
+
+/**
+ * Non-sensitive UI flag indicating the user explicitly tapped Sign Out.
+ * Never stores tokens, DIDs, UIDs, or any credentials.
+ */
+export function hasDeltaExplicitSignOut(): boolean {
+  try {
+    return typeof window !== 'undefined' && window.localStorage.getItem(DELTA_EXPLICIT_SIGNOUT_STORAGE_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+export function setDeltaExplicitSignOut(signedOut: boolean): void {
+  try {
+    if (typeof window === 'undefined') return;
+    if (signedOut) {
+      window.localStorage.setItem(DELTA_EXPLICIT_SIGNOUT_STORAGE_KEY, '1');
+    } else {
+      window.localStorage.removeItem(DELTA_EXPLICIT_SIGNOUT_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage restriction errors inside private WebViews
+  }
+}
+
 /**
  * Checks whether the app is currently running inside the Delta Ecosystem Mini App
  * container with the official `window.delta.authByIdentToken` SDK method exposed.
@@ -312,27 +341,39 @@ export async function verifyDeltaTokenWithBackend(
   const apiBase = resolveBackendApiBaseUrl();
   const endpoint = `${apiBase}/api/delta/auth`;
 
+  const requestBody = JSON.stringify({
+    accCanisterId: tokenResult.accCanisterId,
+    dAppIdentToken: {
+      did: tokenResult.dAppIdentToken.did,
+      token: tokenResult.dAppIdentToken.token,
+    },
+    ...(tokenResult.expiration !== undefined ? { expiration: tokenResult.expiration } : {}),
+    ...(tokenResult.appId !== undefined ? { appId: tokenResult.appId } : {}),
+  });
+
   let response: Response;
   try {
     response = await fetch(endpoint, {
       method: 'POST',
+      credentials: 'include',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        accCanisterId: tokenResult.accCanisterId,
-        dAppIdentToken: {
-          did: tokenResult.dAppIdentToken.did,
-          token: tokenResult.dAppIdentToken.token,
-        },
-        ...(tokenResult.expiration !== undefined ? { expiration: tokenResult.expiration } : {}),
-        ...(tokenResult.appId !== undefined ? { appId: tokenResult.appId } : {}),
-      }),
+      body: requestBody,
     });
   } catch {
-    return {
-      status: 'failed',
-      message:
-        'Unable to reach the dFlix+ authentication verification server. Please check your connection and retry.',
-    };
+    // Graceful compatibility fallback if a live backend has not yet enabled Access-Control-Allow-Credentials
+    try {
+      response = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: requestBody,
+      });
+    } catch {
+      return {
+        status: 'failed',
+        message:
+          'Unable to reach the dFlix+ authentication verification server. Please check your connection and retry.',
+      };
+    }
   }
 
   let payload: {
@@ -387,21 +428,25 @@ export async function verifyDeltaTokenWithBackend(
   };
 }
 
+export interface DeltaRestoredSession {
+  sessionToken: string;
+  expiresAt?: number;
+  cloudBridgeMode: DeltaCloudBridgeMode;
+  firebaseCustomToken?: string;
+  user: DeltaVerifiedUser;
+}
+
 /**
  * Checks whether an existing in-memory Delta session token is still valid on the server
  * and returns a renewed session token plus optional Firebase Custom Token when configured.
  */
-export async function checkDeltaSession(sessionToken: string): Promise<{
-  sessionToken: string;
-  cloudBridgeMode: DeltaCloudBridgeMode;
-  firebaseCustomToken?: string;
-  user: DeltaVerifiedUser;
-} | null> {
+export async function checkDeltaSession(sessionToken: string): Promise<DeltaRestoredSession | null> {
   if (!sessionToken) return null;
   const apiBase = resolveBackendApiBaseUrl();
   try {
     const response = await fetch(`${apiBase}/api/delta/session`, {
       method: 'GET',
+      credentials: 'include',
       headers: {
         Authorization: `Bearer ${sessionToken}`,
       },
@@ -410,6 +455,7 @@ export async function checkDeltaSession(sessionToken: string): Promise<{
     const payload = (await response.json()) as {
       verified?: boolean;
       sessionToken?: string;
+      expiresAt?: number;
       cloudBridgeMode?: DeltaCloudBridgeMode;
       firebaseCustomToken?: string;
       user?: DeltaVerifiedUser;
@@ -417,6 +463,7 @@ export async function checkDeltaSession(sessionToken: string): Promise<{
     if (!payload.verified || !payload.user?.did) return null;
     return {
       sessionToken: payload.sessionToken || sessionToken,
+      ...(typeof payload.expiresAt === 'number' ? { expiresAt: payload.expiresAt } : {}),
       cloudBridgeMode: payload.cloudBridgeMode || 'render_session_bridge',
       ...(payload.firebaseCustomToken ? { firebaseCustomToken: payload.firebaseCustomToken } : {}),
       user: {
@@ -426,6 +473,123 @@ export async function checkDeltaSession(sessionToken: string): Promise<{
     };
   } catch {
     return null;
+  }
+}
+
+/**
+ * Silently restores an active server-verified Delta session from the HttpOnly session cookie
+ * without prompting `window.delta.authByIdentToken()`.
+ */
+export async function restoreDeltaSession(): Promise<DeltaRestoredSession | null> {
+  const apiBase = resolveBackendApiBaseUrl();
+  try {
+    const response = await fetch(`${apiBase}/api/delta/session`, {
+      method: 'GET',
+      credentials: 'include',
+    });
+    if (!response.ok) return null;
+    const payload = (await response.json()) as {
+      verified?: boolean;
+      sessionToken?: string;
+      expiresAt?: number;
+      cloudBridgeMode?: DeltaCloudBridgeMode;
+      firebaseCustomToken?: string;
+      user?: DeltaVerifiedUser;
+    };
+    if (!payload.verified || !payload.sessionToken || !payload.user?.did) return null;
+    return {
+      sessionToken: payload.sessionToken,
+      ...(typeof payload.expiresAt === 'number' ? { expiresAt: payload.expiresAt } : {}),
+      cloudBridgeMode: payload.cloudBridgeMode || 'render_session_bridge',
+      ...(payload.firebaseCustomToken ? { firebaseCustomToken: payload.firebaseCustomToken } : {}),
+      user: {
+        ...payload.user,
+        avatar: safeAvatarUrl(payload.user.avatar),
+      },
+    };
+  } catch {
+    return null;
+  }
+}
+
+export type RefreshDeltaSessionResult =
+  | { status: 'ok'; session: DeltaRestoredSession }
+  | { status: 'unauthorized' }
+  | { status: 'unavailable' };
+
+/**
+ * Refreshes an active server-verified Delta session and extends its sliding expiry.
+ * Never prompts the user to re-authenticate unless the server reports 401/invalid/revoked.
+ */
+export async function refreshDeltaSession(sessionToken?: string | null): Promise<RefreshDeltaSessionResult> {
+  const apiBase = resolveBackendApiBaseUrl();
+  const headers: Record<string, string> = {
+    [DELTA_CSRF_HEADER_NAME]: DELTA_CSRF_HEADER_VALUE,
+  };
+  if (sessionToken) {
+    headers.Authorization = `Bearer ${sessionToken}`;
+  }
+  try {
+    const response = await fetch(`${apiBase}/api/delta/session/refresh`, {
+      method: 'POST',
+      credentials: 'include',
+      headers,
+    });
+    if (response.status === 401) {
+      return { status: 'unauthorized' };
+    }
+    if (!response.ok) {
+      return { status: 'unavailable' };
+    }
+    const payload = (await response.json()) as {
+      verified?: boolean;
+      sessionToken?: string;
+      expiresAt?: number;
+      cloudBridgeMode?: DeltaCloudBridgeMode;
+      firebaseCustomToken?: string;
+      user?: DeltaVerifiedUser;
+    };
+    if (!payload.verified || !payload.sessionToken || !payload.user?.did) {
+      return { status: 'unauthorized' };
+    }
+    return {
+      status: 'ok',
+      session: {
+        sessionToken: payload.sessionToken,
+        ...(typeof payload.expiresAt === 'number' ? { expiresAt: payload.expiresAt } : {}),
+        cloudBridgeMode: payload.cloudBridgeMode || 'render_session_bridge',
+        ...(payload.firebaseCustomToken ? { firebaseCustomToken: payload.firebaseCustomToken } : {}),
+        user: {
+          ...payload.user,
+          avatar: safeAvatarUrl(payload.user.avatar),
+        },
+      },
+    };
+  } catch {
+    return { status: 'unavailable' };
+  }
+}
+
+/**
+ * Revokes the current Delta session on the server and clears the HttpOnly session cookie.
+ * Never deletes saved comments, likes, My List, notification preferences, or history.
+ */
+export async function logoutDeltaSession(sessionToken?: string | null): Promise<void> {
+  const apiBase = resolveBackendApiBaseUrl();
+  const headers: Record<string, string> = {
+    [DELTA_CSRF_HEADER_NAME]: DELTA_CSRF_HEADER_VALUE,
+  };
+  if (sessionToken) {
+    headers.Authorization = `Bearer ${sessionToken}`;
+  }
+  try {
+    await fetch(`${apiBase}/api/delta/logout`, {
+      method: 'POST',
+      credentials: 'include',
+      headers,
+    });
+  } catch {
+    // Local sign-out proceeds even if offline or older backend does not yet expose /api/delta/logout
   }
 }
 
@@ -491,7 +655,13 @@ export async function fetchAllDeltaCloudCommentsForAdmin(
 
 export async function createDeltaCloudComment(
   sessionToken: string,
-  input: { contentType: CommentItem['contentType']; contentId: string; parentId?: string; body: string }
+  input: {
+    contentType: CommentItem['contentType'];
+    contentId: string;
+    parentId?: string;
+    body: string;
+    clientRequestId?: string;
+  }
 ): Promise<CommentItem> {
   const apiBase = resolveBackendApiBaseUrl();
   const response = await fetch(`${apiBase}/api/delta/comments`, {

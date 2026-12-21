@@ -16,8 +16,13 @@ import {
   fetchDeltaAccountInfo,
   fetchDeltaNotificationState,
   fetchDeltaProfileByDid,
+  hasDeltaExplicitSignOut,
   isDeltaEnvironment,
+  logoutDeltaSession,
+  refreshDeltaSession,
   requestDeltaIdentToken,
+  restoreDeltaSession,
+  setDeltaExplicitSignOut,
   syncDeltaProfileWithBackend,
   updateDeltaNotificationPreferences,
   verifyDeltaTokenWithBackend,
@@ -100,6 +105,7 @@ interface AuthContextValue {
   effectiveEmailUpdatesEnabled: boolean;
   effectiveNotificationPreferences: NotificationCategoryPreferences;
   deltaProfileLoading: boolean;
+  bootstrapDeltaAuth: () => Promise<void>;
   startDeltaAuth: () => Promise<void>;
   getDeltaSessionToken: () => string | null;
   getAdminBearerToken: () => Promise<string | null>;
@@ -143,6 +149,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   deltaNotificationPrefsRef.current = deltaNotificationPrefs;
   const deltaSessionTokenRef = useRef<string | null>(null);
   const deltaAuthInFlightRef = useRef(false);
+  const deltaLastRefreshAtRef = useRef<number>(0);
   const deltaUserRef = useRef<DeltaVerifiedUser | null>(null);
   deltaUserRef.current = deltaUser;
 
@@ -308,6 +315,122 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     return unsub;
   }, [syncUserDocument]);
 
+  const hydrateVerifiedDeltaSession = useCallback(
+    async (params: {
+      sessionToken: string;
+      cloudBridgeMode: DeltaCloudBridgeMode;
+      firebaseCustomToken?: string;
+      user: DeltaVerifiedUser;
+      dAppIdentToken?: { did: string; token: string };
+    }) => {
+      const prevDid = deltaUserRef.current?.did;
+      if (prevDid && prevDid !== params.user.did && auth.currentUser) {
+        // Switching Delta accounts: clear previous Firebase session cleanly
+        await signOut(auth).catch(() => undefined);
+        setProfile(null);
+        setAdminRole(null);
+      }
+
+      deltaSessionTokenRef.current = params.sessionToken;
+      deltaLastRefreshAtRef.current = Date.now();
+      setDeltaSessionToken(params.sessionToken);
+      setCloudBridgeMode(params.cloudBridgeMode);
+
+      // Reset per-account notification prefs cleanly before loading verified account state
+      setDeltaNotificationPrefs({
+        notificationsEnabled: true,
+        emailUpdatesEnabled: false,
+        notificationPreferences: { ...DEFAULT_NOTIFICATION_PREFERENCES },
+      });
+
+      // Immediately expose the server-verified user identity
+      let enrichedUser: DeltaVerifiedUser = {
+        ...params.user,
+        avatar: safeAvatarUrl(params.user.avatar),
+      };
+      setDeltaUser(enrichedUser);
+      setDeltaAuthState('authenticated');
+      setDeltaAuthError(null);
+      setDeltaProfileLoading(true);
+
+      // Enrich profile & load per-user notification state in parallel:
+      // 1) window.delta.getDAppAcctInfo() -> balance, uid (only when fresh SDK token is present)
+      // 2) window.delta.listAvatarNickname([verifiedDID]) -> real nickname, avatarSrc/avatar
+      // 3) GET /api/delta/notifications/state -> verified per-DID notification preferences
+      // Failures never drop or replace the verified identity.
+      const [acctInfo, profileInfo, notifState] = await Promise.all([
+        params.dAppIdentToken ? fetchDeltaAccountInfo(params.dAppIdentToken) : Promise.resolve(null),
+        fetchDeltaProfileByDid(params.user.did),
+        fetchDeltaNotificationState(params.sessionToken),
+      ]);
+      void ensureDeltaAnalyticsSession(params.sessionToken, detectDeviceCategory());
+      setDeltaProfileLoading(false);
+
+      // Guard against stale async result if user switched accounts or logged out
+      if (deltaSessionTokenRef.current !== params.sessionToken) {
+        return;
+      }
+
+      if (notifState) {
+        setDeltaNotificationPrefs({
+          notificationsEnabled: notifState.notificationsEnabled,
+          emailUpdatesEnabled: notifState.emailUpdatesEnabled,
+          notificationPreferences: { ...notifState.notificationPreferences },
+        });
+      }
+
+      const nextNickname = profileInfo?.nickname || enrichedUser.username;
+      const nextAvatar = safeAvatarUrl(profileInfo?.avatar || enrichedUser.avatar);
+      const nextBalance = acctInfo?.balance ?? enrichedUser.balance;
+      const nextUid = enrichedUser.uid || acctInfo?.uid || '';
+
+      const profileChanged =
+        nextNickname !== enrichedUser.username ||
+        nextAvatar !== enrichedUser.avatar ||
+        nextBalance !== enrichedUser.balance ||
+        nextUid !== enrichedUser.uid;
+
+      if (profileChanged) {
+        enrichedUser = {
+          ...enrichedUser,
+          uid: nextUid,
+          username: nextNickname,
+          avatar: nextAvatar,
+          ...(nextBalance !== undefined ? { balance: nextBalance } : {}),
+        };
+        setDeltaUser(enrichedUser);
+        const synced = await syncDeltaProfileWithBackend(params.sessionToken, {
+          nickname: nextNickname,
+          avatar: nextAvatar,
+          ...(nextBalance !== undefined ? { balance: nextBalance } : {}),
+        });
+        if (synced && deltaSessionTokenRef.current === params.sessionToken) {
+          setDeltaUser((prev) =>
+            prev && prev.did === synced.did
+              ? {
+                  ...prev,
+                  ...synced,
+                  avatar: safeAvatarUrl(synced.avatar || prev.avatar),
+                }
+              : prev
+          );
+        }
+      }
+
+      // Complete official Firebase Custom Auth bridge automatically if the backend
+      // minted a signed Firebase Custom Token (FIREBASE_SERVICE_ACCOUNT_JSON configured).
+      if (params.firebaseCustomToken) {
+        try {
+          await signInWithCustomToken(auth, params.firebaseCustomToken);
+        } catch {
+          // Keep verified Render session bridge active if client Firebase custom token sign-in fails
+          setCloudBridgeMode('render_session_bridge');
+        }
+      }
+    },
+    []
+  );
+
   const startDeltaAuth = useCallback(async () => {
     if (deltaAuthInFlightRef.current) return;
     if (deltaSessionTokenRef.current && deltaUserRef.current?.verified) {
@@ -317,6 +440,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       setIsDeltaEnv(false);
       return;
     }
+    setDeltaExplicitSignOut(false);
     setIsDeltaEnv(true);
     setDeltaAuthAttempted(true);
     deltaAuthInFlightRef.current = true;
@@ -374,110 +498,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       }
 
       if (result.outcome === 'verified') {
-        const prevDid = deltaUserRef.current?.did;
-        if (prevDid && prevDid !== result.user.did && auth.currentUser) {
-          // Switching Delta accounts: clear previous Firebase session cleanly
-          await signOut(auth).catch(() => undefined);
-          setProfile(null);
-          setAdminRole(null);
-        }
-
-        // Persist session strictly in memory
-        deltaSessionTokenRef.current = result.sessionToken;
-        setDeltaSessionToken(result.sessionToken);
-        setCloudBridgeMode(result.cloudBridgeMode);
-
-        // Reset per-account notification prefs cleanly before loading verified account state
-        setDeltaNotificationPrefs({
-          notificationsEnabled: true,
-          emailUpdatesEnabled: false,
-          notificationPreferences: { ...DEFAULT_NOTIFICATION_PREFERENCES },
+        await hydrateVerifiedDeltaSession({
+          sessionToken: result.sessionToken,
+          cloudBridgeMode: result.cloudBridgeMode,
+          firebaseCustomToken: result.firebaseCustomToken,
+          user: result.user,
+          dAppIdentToken: result.dAppIdentToken,
         });
-
-        // Immediately expose the server-verified user identity
-        let enrichedUser: DeltaVerifiedUser = {
-          ...result.user,
-          avatar: safeAvatarUrl(result.user.avatar),
-        };
-        setDeltaUser(enrichedUser);
-        setDeltaAuthState('authenticated');
-        setDeltaAuthError(null);
-        setDeltaProfileLoading(true);
-
-        // Enrich profile & load per-user notification state in parallel:
-        // 1) window.delta.getDAppAcctInfo() -> balance, uid
-        // 2) window.delta.listAvatarNickname([verifiedDID]) -> real nickname, avatarSrc/avatar
-        // 3) GET /api/delta/notifications/state -> verified per-DID notification preferences
-        // Failures never drop or replace the verified identity.
-        const [acctInfo, profileInfo, notifState] = await Promise.all([
-          fetchDeltaAccountInfo(result.dAppIdentToken),
-          fetchDeltaProfileByDid(result.user.did),
-          fetchDeltaNotificationState(result.sessionToken),
-        ]);
-        void ensureDeltaAnalyticsSession(result.sessionToken, detectDeviceCategory());
-        setDeltaProfileLoading(false);
-
-        // Guard against stale async result if user switched accounts or logged out
-        if (deltaSessionTokenRef.current !== result.sessionToken) {
-          return;
-        }
-
-        if (notifState) {
-          setDeltaNotificationPrefs({
-            notificationsEnabled: notifState.notificationsEnabled,
-            emailUpdatesEnabled: notifState.emailUpdatesEnabled,
-            notificationPreferences: { ...notifState.notificationPreferences },
-          });
-        }
-
-        const nextNickname = profileInfo?.nickname || enrichedUser.username;
-        const nextAvatar = safeAvatarUrl(profileInfo?.avatar || enrichedUser.avatar);
-        const nextBalance = acctInfo?.balance ?? enrichedUser.balance;
-        const nextUid = enrichedUser.uid || acctInfo?.uid || '';
-
-        const profileChanged =
-          nextNickname !== enrichedUser.username ||
-          nextAvatar !== enrichedUser.avatar ||
-          nextBalance !== enrichedUser.balance ||
-          nextUid !== enrichedUser.uid;
-
-        if (profileChanged) {
-          enrichedUser = {
-            ...enrichedUser,
-            uid: nextUid,
-            username: nextNickname,
-            avatar: nextAvatar,
-            ...(nextBalance !== undefined ? { balance: nextBalance } : {}),
-          };
-          setDeltaUser(enrichedUser);
-          const synced = await syncDeltaProfileWithBackend(result.sessionToken, {
-            nickname: nextNickname,
-            avatar: nextAvatar,
-            ...(nextBalance !== undefined ? { balance: nextBalance } : {}),
-          });
-          if (synced && deltaSessionTokenRef.current === result.sessionToken) {
-            setDeltaUser((prev) =>
-              prev && prev.did === synced.did
-                ? {
-                    ...prev,
-                    ...synced,
-                    avatar: safeAvatarUrl(synced.avatar || prev.avatar),
-                  }
-                : prev
-            );
-          }
-        }
-
-        // Complete official Firebase Custom Auth bridge automatically if the backend
-        // minted a signed Firebase Custom Token (FIREBASE_SERVICE_ACCOUNT_JSON configured).
-        if (result.firebaseCustomToken) {
-          try {
-            await signInWithCustomToken(auth, result.firebaseCustomToken);
-          } catch {
-            // Keep verified Render session bridge active if client Firebase custom token sign-in fails
-            setCloudBridgeMode('render_session_bridge');
-          }
-        }
       } else if (result.outcome === 'cancelled') {
         setDeltaUser(null);
         setDeltaSessionToken(null);
@@ -506,7 +533,94 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     } finally {
       deltaAuthInFlightRef.current = false;
     }
-  }, []);
+  }, [hydrateVerifiedDeltaSession]);
+
+  /**
+   * Startup boot inside Delta Mini App:
+   * 1) If the user explicitly signed out, stay signed out until they tap Sign In.
+   * 2) Otherwise restore the active server-verified HttpOnly session silently (no auth prompt).
+   * 3) Only call `window.delta.authByIdentToken()` if no valid persisted session exists.
+   */
+  const bootstrapDeltaAuth = useCallback(async () => {
+    if (deltaAuthInFlightRef.current) return;
+    if (deltaSessionTokenRef.current && deltaUserRef.current?.verified) return;
+    if (!isDeltaEnvironment()) {
+      setIsDeltaEnv(false);
+      return;
+    }
+    setIsDeltaEnv(true);
+    setDeltaAuthAttempted(true);
+
+    if (hasDeltaExplicitSignOut()) {
+      setDeltaAuthState('idle');
+      setDeltaAuthError(null);
+      return;
+    }
+
+    deltaAuthInFlightRef.current = true;
+    setDeltaAuthState('authenticating');
+    setDeltaAuthError(null);
+    let restored = false;
+    try {
+      const existing = await restoreDeltaSession();
+      if (existing && !hasDeltaExplicitSignOut()) {
+        restored = true;
+        await hydrateVerifiedDeltaSession({
+          sessionToken: existing.sessionToken,
+          cloudBridgeMode: existing.cloudBridgeMode,
+          firebaseCustomToken: existing.firebaseCustomToken,
+          user: existing.user,
+        });
+      }
+    } catch {
+      restored = false;
+    } finally {
+      deltaAuthInFlightRef.current = false;
+    }
+
+    if (!restored && !hasDeltaExplicitSignOut()) {
+      await startDeltaAuth();
+    }
+  }, [hydrateVerifiedDeltaSession, startDeltaAuth]);
+
+  // Silently extend active Delta sessions when returning to the Mini App after >= 30 min.
+  // If the server reports the session is invalid/revoked (401), clear local state cleanly.
+  useEffect(() => {
+    if (!isDeltaEnv || !deltaSessionToken) return;
+    const handleVisibility = () => {
+      if (document.visibilityState !== 'visible') return;
+      const activeToken = deltaSessionTokenRef.current;
+      if (!activeToken) return;
+      if (Date.now() - deltaLastRefreshAtRef.current < 30 * 60 * 1000) return;
+      void refreshDeltaSession(activeToken).then((res) => {
+        if (deltaSessionTokenRef.current !== activeToken) return;
+        if (res.status === 'ok') {
+          deltaSessionTokenRef.current = res.session.sessionToken;
+          deltaLastRefreshAtRef.current = Date.now();
+          setDeltaSessionToken(res.session.sessionToken);
+          setCloudBridgeMode(res.session.cloudBridgeMode);
+          setDeltaUser((prev) =>
+            prev && prev.did === res.session.user.did
+              ? {
+                  ...prev,
+                  ...res.session.user,
+                  avatar: safeAvatarUrl(res.session.user.avatar || prev.avatar),
+                }
+              : res.session.user
+          );
+        } else if (res.status === 'unauthorized') {
+          deltaSessionTokenRef.current = null;
+          setDeltaSessionToken(null);
+          setDeltaUser(null);
+          setCloudBridgeMode('none');
+          setDeltaAuthState('idle');
+          setDeltaAuthError('Your Delta session expired. Please sign in again.');
+        }
+      });
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => document.removeEventListener('visibilitychange', handleVisibility);
+  }, [deltaSessionToken, isDeltaEnv]);
 
   const getDeltaSessionToken = useCallback((): string | null => {
     return deltaSessionTokenRef.current;
@@ -550,7 +664,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   }, []);
 
   const logout = useCallback(async () => {
+    const activeToken = deltaSessionTokenRef.current;
+    if (isDeltaEnv || activeToken) {
+      setDeltaExplicitSignOut(true);
+    }
     deltaSessionTokenRef.current = null;
+    deltaLastRefreshAtRef.current = 0;
     setDeltaSessionToken(null);
     setCloudBridgeMode('none');
     setDeltaProfileLoading(false);
@@ -562,6 +681,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       emailUpdatesEnabled: false,
       notificationPreferences: { ...DEFAULT_NOTIFICATION_PREFERENCES },
     });
+    if (activeToken || isDeltaEnv) {
+      await logoutDeltaSession(activeToken);
+    }
     if (auth.currentUser) {
       await signOut(auth);
     }
@@ -569,7 +691,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setAdminRole(null);
     setIsDeltaVerifiedFirebase(false);
     setHasFirebaseDeltaSuperAdminClaim(false);
-  }, []);
+  }, [isDeltaEnv]);
 
   const updateProfilePreferences = useCallback(
     async (patch: ProfilePreferencePatch) => {
@@ -805,6 +927,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       effectiveEmailUpdatesEnabled,
       effectiveNotificationPreferences,
       deltaProfileLoading,
+      bootstrapDeltaAuth,
       startDeltaAuth,
       getDeltaSessionToken,
       getAdminBearerToken,
@@ -816,6 +939,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     [
       authError,
       authReady,
+      bootstrapDeltaAuth,
       canQueryAdminFirestore,
       cloudBridgeMode,
       deltaAuthAttempted,

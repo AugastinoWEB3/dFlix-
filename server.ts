@@ -20,9 +20,14 @@ const DELTA_SUPER_ADMIN_DID = 'D2YU0FEB5P3R5';
 const DELTA_SUPER_ADMIN_USERNAME = 'Augastino';
 const FIREBASE_PROJECT_ID = 'empyrean-patrol-bvxch';
 const BOOTSTRAP_ADMIN_EMAILS = ['frank.gwaza.fg@gmail.com'];
-const DELTA_SESSION_TTL_MS = 12 * 60 * 60 * 1000;
+const DELTA_SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const DELTA_SESSION_COOKIE_NAME = 'dflix_delta_session';
+const DELTA_CSRF_HEADER_NAME = 'x-requested-with';
+const DELTA_CSRF_HEADER_VALUE = 'dFlix-Delta-MiniApp';
 const DELTA_EXPIRATION_CLOCK_SKEW_MS = 60 * 1000;
 const EPHEMERAL_SESSION_SECRET = crypto.randomBytes(32).toString('hex');
+const MAX_PERSISTENT_SESSIONS = 2000;
+const MAX_REVOKED_SESSION_JTIS = 4000;
 
 function normalizeEpochIntegerToMs(value: bigint): number | null {
   // Relative durations/TTLs (e.g. 3600, 86400, 2592000) are not Unix epoch timestamps.
@@ -172,6 +177,7 @@ interface DeltaCloudComment {
   status: 'visible' | 'hidden';
   edited: boolean;
   source: 'delta_cloud';
+  clientRequestId?: string;
   createdAtIso: string;
   updatedAtIso: string;
 }
@@ -289,6 +295,7 @@ function mintFirebaseCustomToken(record: DeltaAuthRecord): string | null {
 }
 
 interface DeltaSessionPayload {
+  jti: string;
   did: string;
   uid: string;
   username: string;
@@ -297,6 +304,20 @@ interface DeltaSessionPayload {
   isSuperAdmin: boolean;
   iat: number;
   exp: number;
+}
+
+interface DeltaPersistentSessionRecord {
+  idHash: string;
+  jti: string;
+  did: string;
+  uid: string;
+  username: string;
+  accCanisterId: string;
+  appId: number;
+  isSuperAdmin: boolean;
+  createdAtMs: number;
+  expiresAtMs: number;
+  lastSeenAtMs: number;
 }
 
 // Official Candid IDL for Delta Main Canister (ojpsk-siaaa-aaaam-adtea-cai)
@@ -521,6 +542,8 @@ if (!HAS_EXPLICIT_DELTA_RECORDS_FILE && !HAS_EXPLICIT_DELTA_INTERACTIONS_FILE) {
 const deltaCommentsById = new Map<string, DeltaCloudComment>();
 const deltaLikesByKey = new Map<string, DeltaCloudLike>();
 const deltaNotificationsByDid = new Map<string, DeltaCloudNotificationState>();
+const deltaPersistentSessionsByHash = new Map<string, DeltaPersistentSessionRecord>();
+const revokedDeltaSessionJtis = new Map<string, number>();
 
 type DeltaMyListContentType = 'movie' | 'series' | 'video';
 
@@ -766,6 +789,8 @@ function loadDeltaInteractionsFromDisk(): void {
       viewTotals?: unknown;
       searchLogs?: unknown;
       rewardedAdsConfig?: unknown;
+      sessions?: unknown;
+      revokedSessionJtis?: unknown;
     };
     if (Array.isArray(parsed.comments)) {
       for (const item of parsed.comments) {
@@ -792,6 +817,9 @@ function loadDeltaInteractionsFromDisk(): void {
             status: item.status === 'hidden' ? 'hidden' : 'visible',
             edited: Boolean(item.edited),
             source: 'delta_cloud',
+            ...(typeof item.clientRequestId === 'string' && /^[a-zA-Z0-9_-]{8,80}$/.test(item.clientRequestId)
+              ? { clientRequestId: item.clientRequestId }
+              : {}),
             createdAtIso: typeof item.createdAtIso === 'string' ? item.createdAtIso : new Date().toISOString(),
             updatedAtIso: typeof item.updatedAtIso === 'string' ? item.updatedAtIso : new Date().toISOString(),
           });
@@ -990,6 +1018,55 @@ function loadDeltaInteractionsFromDisk(): void {
       if (typeof cfg.enabled === 'boolean') deltaRewardedAdsConfig.enabled = cfg.enabled;
       if (typeof cfg.showOnHome === 'boolean') deltaRewardedAdsConfig.showOnHome = cfg.showOnHome;
     }
+    const nowMs = Date.now();
+    if (Array.isArray(parsed.revokedSessionJtis)) {
+      for (const entry of parsed.revokedSessionJtis) {
+        if (
+          entry &&
+          typeof entry === 'object' &&
+          typeof (entry as Record<string, unknown>).jti === 'string' &&
+          /^[a-zA-Z0-9_-]{8,128}$/.test(String((entry as Record<string, unknown>).jti))
+        ) {
+          const jti = String((entry as Record<string, unknown>).jti);
+          const expRaw = (entry as Record<string, unknown>).expiresAtMs;
+          const expMs = typeof expRaw === 'number' && Number.isFinite(expRaw) ? expRaw : nowMs + DELTA_SESSION_TTL_MS;
+          if (expMs > nowMs) {
+            revokedDeltaSessionJtis.set(jti, expMs);
+          }
+        }
+      }
+    }
+    if (Array.isArray(parsed.sessions)) {
+      for (const item of parsed.sessions) {
+        if (!item || typeof item !== 'object') continue;
+        const s = item as Record<string, unknown>;
+        const idHash = typeof s.idHash === 'string' ? s.idHash.trim() : '';
+        const jti = typeof s.jti === 'string' ? s.jti.trim() : '';
+        const did = typeof s.did === 'string' ? s.did.trim() : '';
+        const expiresAtMs = typeof s.expiresAtMs === 'number' && Number.isFinite(s.expiresAtMs) ? s.expiresAtMs : 0;
+        if (
+          /^[a-f0-9]{64}$/.test(idHash) &&
+          /^[a-zA-Z0-9_-]{8,128}$/.test(jti) &&
+          did &&
+          expiresAtMs > nowMs &&
+          !revokedDeltaSessionJtis.has(jti)
+        ) {
+          deltaPersistentSessionsByHash.set(idHash, {
+            idHash,
+            jti,
+            did,
+            uid: typeof s.uid === 'string' ? s.uid.slice(0, 64) : '',
+            username: typeof s.username === 'string' && s.username.trim() ? s.username.trim().slice(0, 80) : did,
+            accCanisterId: typeof s.accCanisterId === 'string' ? s.accCanisterId.slice(0, 200) : '',
+            appId: typeof s.appId === 'number' && Number.isInteger(s.appId) && s.appId > 0 ? s.appId : 0,
+            isSuperAdmin: did === DELTA_SUPER_ADMIN_DID && s.isSuperAdmin === true,
+            createdAtMs: typeof s.createdAtMs === 'number' && Number.isFinite(s.createdAtMs) ? s.createdAtMs : nowMs,
+            expiresAtMs,
+            lastSeenAtMs: typeof s.lastSeenAtMs === 'number' && Number.isFinite(s.lastSeenAtMs) ? s.lastSeenAtMs : nowMs,
+          });
+        }
+      }
+    }
   } catch (err) {
     console.error('Failed to load Delta interactions:', err instanceof Error ? err.message : String(err));
   }
@@ -1008,6 +1085,31 @@ function saveDeltaInteractionsToDisk(): void {
         allMyList.push(item);
       }
     }
+    const nowMs = Date.now();
+    for (const [hash, rec] of deltaPersistentSessionsByHash.entries()) {
+      if (rec.expiresAtMs <= nowMs || revokedDeltaSessionJtis.has(rec.jti)) {
+        deltaPersistentSessionsByHash.delete(hash);
+      }
+    }
+    if (deltaPersistentSessionsByHash.size > MAX_PERSISTENT_SESSIONS) {
+      const sorted = Array.from(deltaPersistentSessionsByHash.values()).sort(
+        (a, b) => b.lastSeenAtMs - a.lastSeenAtMs
+      );
+      deltaPersistentSessionsByHash.clear();
+      for (const s of sorted.slice(0, MAX_PERSISTENT_SESSIONS)) {
+        deltaPersistentSessionsByHash.set(s.idHash, s);
+      }
+    }
+    for (const [jti, expMs] of revokedDeltaSessionJtis.entries()) {
+      if (expMs <= nowMs) revokedDeltaSessionJtis.delete(jti);
+    }
+    if (revokedDeltaSessionJtis.size > MAX_REVOKED_SESSION_JTIS) {
+      const entries = Array.from(revokedDeltaSessionJtis.entries()).sort((a, b) => b[1] - a[1]);
+      revokedDeltaSessionJtis.clear();
+      for (const [jti, expMs] of entries.slice(0, MAX_REVOKED_SESSION_JTIS)) {
+        revokedDeltaSessionJtis.set(jti, expMs);
+      }
+    }
     const tmpPath = `${DELTA_INTERACTIONS_FILE}.tmp`;
     fs.writeFileSync(
       tmpPath,
@@ -1022,6 +1124,11 @@ function saveDeltaInteractionsToDisk(): void {
           viewTotals: Object.fromEntries(deltaViewTotalsByKey.entries()),
           searchLogs: deltaSearchLogs,
           rewardedAdsConfig: deltaRewardedAdsConfig,
+          sessions: Array.from(deltaPersistentSessionsByHash.values()),
+          revokedSessionJtis: Array.from(revokedDeltaSessionJtis.entries()).map(([jti, expiresAtMs]) => ({
+            jti,
+            expiresAtMs,
+          })),
         },
         null,
         2
@@ -1109,9 +1216,86 @@ function base64UrlDecode(input: string): string {
   return Buffer.from(input, 'base64url').toString('utf8');
 }
 
-function signDeltaSession(record: DeltaAuthRecord): string {
+function hashSessionHandle(rawHandle: string): string {
+  return crypto.createHash('sha256').update(rawHandle).digest('hex');
+}
+
+function isLocalhostRequest(req: Request): boolean {
+  const host = String(req.headers['x-forwarded-host'] || req.headers.host || '').toLowerCase();
+  return host.startsWith('localhost') || host.startsWith('127.0.0.1');
+}
+
+function isHttpsRequest(req: Request): boolean {
+  const xfProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+  if (xfProto === 'https') return true;
+  if (xfProto === 'http') return false;
+  if (req.secure) return true;
+  return IS_PROD && !isLocalhostRequest(req);
+}
+
+function parseCookieValue(req: Request, name: string): string {
+  const header = typeof req.headers.cookie === 'string' ? req.headers.cookie : '';
+  if (!header) return '';
+  for (const part of header.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx === -1) continue;
+    const key = part.slice(0, idx).trim();
+    if (key === name) {
+      const raw = part.slice(idx + 1).trim();
+      try {
+        return decodeURIComponent(raw);
+      } catch {
+        return raw;
+      }
+    }
+  }
+  return '';
+}
+
+function emitDeltaSessionCookie(res: Response, req: Request, rawHandle: string, maxAgeSeconds: number): void {
+  const parts = [
+    `${DELTA_SESSION_COOKIE_NAME}=${encodeURIComponent(rawHandle)}`,
+    'Path=/',
+    'HttpOnly',
+    `Max-Age=${Math.max(0, Math.floor(maxAgeSeconds))}`,
+  ];
+  if (isHttpsRequest(req)) {
+    parts.push('Secure', 'SameSite=None', 'Partitioned');
+  } else {
+    parts.push('SameSite=Lax');
+  }
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+function clearDeltaSessionCookie(res: Response, req: Request): void {
+  const parts = [
+    `${DELTA_SESSION_COOKIE_NAME}=`,
+    'Path=/',
+    'HttpOnly',
+    'Max-Age=0',
+    'Expires=Thu, 01 Jan 1970 00:00:00 GMT',
+  ];
+  if (isHttpsRequest(req)) {
+    parts.push('Secure', 'SameSite=None', 'Partitioned');
+  } else {
+    parts.push('SameSite=Lax');
+  }
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+function signDeltaSession(record: DeltaAuthRecord, existingJti?: string, existingExp?: number): {
+  token: string;
+  jti: string;
+  iat: number;
+  exp: number;
+} {
   const now = Date.now();
+  const jti = existingJti && /^[a-zA-Z0-9_-]{8,128}$/.test(existingJti)
+    ? existingJti
+    : `ds_${crypto.randomBytes(16).toString('hex')}`;
+  const exp = existingExp && existingExp > now ? existingExp : now + DELTA_SESSION_TTL_MS;
   const payload: DeltaSessionPayload = {
+    jti,
     did: record.did,
     uid: record.uid,
     username: record.username,
@@ -1119,14 +1303,76 @@ function signDeltaSession(record: DeltaAuthRecord): string {
     appId: record.appId,
     isSuperAdmin: record.did === DELTA_SUPER_ADMIN_DID,
     iat: now,
-    exp: now + DELTA_SESSION_TTL_MS,
+    exp,
   };
   const encodedPayload = base64UrlEncode(JSON.stringify(payload));
   const signature = crypto
     .createHmac('sha256', getDeltaSessionSecret())
     .update(encodedPayload)
     .digest('base64url');
-  return `${encodedPayload}.${signature}`;
+  return { token: `${encodedPayload}.${signature}`, jti, iat: now, exp };
+}
+
+function issueDeltaPersistentSession(record: DeltaAuthRecord, res: Response, req: Request): {
+  sessionToken: string;
+  jti: string;
+  expiresAtMs: number;
+} {
+  const rawHandle = crypto.randomBytes(32).toString('base64url');
+  const idHash = hashSessionHandle(rawHandle);
+  const signed = signDeltaSession(record);
+  const nowMs = Date.now();
+  const persistent: DeltaPersistentSessionRecord = {
+    idHash,
+    jti: signed.jti,
+    did: record.did,
+    uid: record.uid,
+    username: record.username,
+    accCanisterId: record.accCanisterId,
+    appId: record.appId,
+    isSuperAdmin: record.did === DELTA_SUPER_ADMIN_DID,
+    createdAtMs: nowMs,
+    expiresAtMs: signed.exp,
+    lastSeenAtMs: nowMs,
+  };
+  deltaPersistentSessionsByHash.set(idHash, persistent);
+  saveDeltaInteractionsToDisk();
+  emitDeltaSessionCookie(res, req, rawHandle, Math.floor(DELTA_SESSION_TTL_MS / 1000));
+  return { sessionToken: signed.token, jti: signed.jti, expiresAtMs: signed.exp };
+}
+
+function resolveDeltaSessionFromCookie(req: Request): DeltaPersistentSessionRecord | null {
+  const rawHandle = parseCookieValue(req, DELTA_SESSION_COOKIE_NAME);
+  if (!rawHandle || rawHandle.length < 20 || rawHandle.length > 256) return null;
+  const idHash = hashSessionHandle(rawHandle);
+  const rec = deltaPersistentSessionsByHash.get(idHash);
+  if (!rec) return null;
+  if (rec.expiresAtMs <= Date.now()) {
+    deltaPersistentSessionsByHash.delete(idHash);
+    saveDeltaInteractionsToDisk();
+    return null;
+  }
+  if (revokedDeltaSessionJtis.has(rec.jti)) {
+    deltaPersistentSessionsByHash.delete(idHash);
+    saveDeltaInteractionsToDisk();
+    return null;
+  }
+  return rec;
+}
+
+function verifyCsrfForCookieMutation(req: Request): boolean {
+  const csrfHeader = String(req.headers[DELTA_CSRF_HEADER_NAME] || '').trim();
+  if (csrfHeader === DELTA_CSRF_HEADER_VALUE) return true;
+  const origin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+  const host = String(req.headers['x-forwarded-host'] || req.headers.host || '').trim().toLowerCase();
+  if (origin && host) {
+    try {
+      if (new URL(origin).host.toLowerCase() === host) return true;
+    } catch {
+      return false;
+    }
+  }
+  return false;
 }
 
 function verifyDeltaSession(token: string): DeltaSessionPayload | null {
@@ -1155,7 +1401,12 @@ function verifyDeltaSession(token: string): DeltaSessionPayload | null {
     ) {
       return null;
     }
+    const jti = typeof payload.jti === 'string' ? payload.jti.trim() : '';
+    if (jti && revokedDeltaSessionJtis.has(jti)) {
+      return null;
+    }
     return {
+      jti,
       did: payload.did,
       uid: typeof payload.uid === 'string' ? payload.uid : '',
       username: typeof payload.username === 'string' ? payload.username : payload.did,
@@ -1498,14 +1749,15 @@ async function handleDeltaAuth(req: Request, res: Response): Promise<void> {
     accCanisterId: authoritativeCanisterId,
     appId: effectiveAppId,
   });
-  const sessionToken = signDeltaSession(record);
+  const issued = issueDeltaPersistentSession(record, res, req);
   const firebaseCustomToken = mintFirebaseCustomToken(record);
   const cloudBridgeMode = firebaseCustomToken ? 'firebase_custom_token' : 'render_session_bridge';
 
   res.json({
     verified: true,
     verificationStatus: 'verified',
-    sessionToken,
+    sessionToken: issued.sessionToken,
+    expiresAt: issued.expiresAtMs,
     cloudBridgeMode,
     ...(firebaseCustomToken ? { firebaseCustomToken } : {}),
     user: {
@@ -1529,17 +1781,73 @@ async function handleDeltaAuth(req: Request, res: Response): Promise<void> {
   });
 }
 
-function handleDeltaSession(req: Request, res: Response): void {
+function buildDeltaSessionUserResponse(effectiveRecord: DeltaAuthRecord, isSuperAdmin: boolean) {
+  return {
+    did: effectiveRecord.did,
+    uid: effectiveRecord.uid,
+    username: effectiveRecord.username,
+    avatar: effectiveRecord.avatar,
+    balance: effectiveRecord.balance,
+    cCode: effectiveRecord.cCode,
+    roles: effectiveRecord.roles,
+    accCanisterId: effectiveRecord.accCanisterId,
+    appId: effectiveRecord.appId,
+    verified: true,
+    isSuperAdmin: effectiveRecord.did === DELTA_SUPER_ADMIN_DID && isSuperAdmin,
+    authStatus: 'verified',
+    authSource: 'delta_miniapp',
+    firstAuthenticatedAt: effectiveRecord.firstAuthenticatedAt,
+    lastAuthenticatedAt: effectiveRecord.lastAuthenticatedAt,
+    authCount: effectiveRecord.authCount,
+  };
+}
+
+function resolveEffectiveDeltaSession(req: Request): {
+  session: DeltaSessionPayload;
+  cookieRecord: DeltaPersistentSessionRecord | null;
+  viaBearer: boolean;
+} | null {
   const token = extractBearerToken(req);
-  if (!token) {
-    res.status(401).json({ verified: false, error: 'Missing session token.' });
-    return;
+  if (token) {
+    const verified = verifyDeltaSession(token);
+    if (!verified) return null;
+    const cookieRec = resolveDeltaSessionFromCookie(req);
+    return {
+      session: verified,
+      cookieRecord: cookieRec && cookieRec.jti === verified.jti ? cookieRec : null,
+      viaBearer: true,
+    };
   }
-  const session = verifyDeltaSession(token);
-  if (!session) {
+  const cookieRec = resolveDeltaSessionFromCookie(req);
+  if (!cookieRec) return null;
+  return {
+    session: {
+      jti: cookieRec.jti,
+      did: cookieRec.did,
+      uid: cookieRec.uid,
+      username: cookieRec.username,
+      accCanisterId: cookieRec.accCanisterId,
+      appId: cookieRec.appId,
+      isSuperAdmin: cookieRec.did === DELTA_SUPER_ADMIN_DID && cookieRec.isSuperAdmin === true,
+      iat: cookieRec.createdAtMs,
+      exp: cookieRec.expiresAtMs,
+    },
+    cookieRecord: cookieRec,
+    viaBearer: false,
+  };
+}
+
+function handleDeltaSession(req: Request, res: Response): void {
+  const resolved = resolveEffectiveDeltaSession(req);
+  if (!resolved) {
+    const hasCookie = Boolean(parseCookieValue(req, DELTA_SESSION_COOKIE_NAME));
+    if (hasCookie) {
+      clearDeltaSessionCookie(res, req);
+    }
     res.status(401).json({ verified: false, error: 'Invalid or expired Delta session.' });
     return;
   }
+  const { session, cookieRecord } = resolved;
   const record = deltaRecordsByDid.get(session.did);
   const effectiveRecord: DeltaAuthRecord = record || {
     did: session.did,
@@ -1553,39 +1861,131 @@ function handleDeltaSession(req: Request, res: Response): void {
     authStatus: 'verified',
     authSource: 'delta_miniapp',
     isSuperAdmin: session.did === DELTA_SUPER_ADMIN_DID && session.isSuperAdmin,
-    firstAuthenticatedAt: new Date(session.iat).toISOString(),
-    lastAuthenticatedAt: new Date(session.iat).toISOString(),
+    firstAuthenticatedAt: new Date(session.iat || Date.now()).toISOString(),
+    lastAuthenticatedAt: new Date(session.iat || Date.now()).toISOString(),
     authCount: 1,
   };
+  const nowMs = Date.now();
+  const nextExpMs = nowMs + DELTA_SESSION_TTL_MS;
+  if (cookieRecord && nowMs - cookieRecord.lastSeenAtMs > 5 * 60 * 1000) {
+    cookieRecord.lastSeenAtMs = nowMs;
+    cookieRecord.expiresAtMs = nextExpMs;
+    cookieRecord.username = effectiveRecord.username;
+    cookieRecord.uid = effectiveRecord.uid;
+    saveDeltaInteractionsToDisk();
+  }
+  const renewed = signDeltaSession(effectiveRecord, session.jti || undefined, nextExpMs);
   const firebaseCustomToken = mintFirebaseCustomToken(effectiveRecord);
   const cloudBridgeMode = firebaseCustomToken ? 'firebase_custom_token' : 'render_session_bridge';
-  // Renew HMAC session token safely when requested
-  const renewedSessionToken = signDeltaSession(effectiveRecord);
 
   res.json({
     verified: true,
-    sessionToken: renewedSessionToken,
+    sessionToken: renewed.token,
+    expiresAt: renewed.exp,
     cloudBridgeMode,
     ...(firebaseCustomToken ? { firebaseCustomToken } : {}),
-    user: {
-      did: effectiveRecord.did,
-      uid: effectiveRecord.uid,
-      username: effectiveRecord.username,
-      avatar: effectiveRecord.avatar,
-      balance: effectiveRecord.balance,
-      cCode: effectiveRecord.cCode,
-      roles: effectiveRecord.roles,
-      accCanisterId: effectiveRecord.accCanisterId,
-      appId: effectiveRecord.appId,
-      verified: true,
-      isSuperAdmin: effectiveRecord.did === DELTA_SUPER_ADMIN_DID && session.isSuperAdmin,
-      authStatus: 'verified',
-      authSource: 'delta_miniapp',
-      firstAuthenticatedAt: effectiveRecord.firstAuthenticatedAt,
-      lastAuthenticatedAt: effectiveRecord.lastAuthenticatedAt,
-      authCount: effectiveRecord.authCount,
-    },
+    user: buildDeltaSessionUserResponse(effectiveRecord, session.isSuperAdmin),
   });
+}
+
+function handleDeltaSessionRefresh(req: Request, res: Response): void {
+  const resolved = resolveEffectiveDeltaSession(req);
+  if (!resolved) {
+    if (parseCookieValue(req, DELTA_SESSION_COOKIE_NAME)) {
+      clearDeltaSessionCookie(res, req);
+    }
+    res.status(401).json({ verified: false, error: 'Invalid or expired Delta session.' });
+    return;
+  }
+  if (!resolved.viaBearer && !verifyCsrfForCookieMutation(req)) {
+    res.status(403).json({ verified: false, error: 'Forbidden request origin.' });
+    return;
+  }
+  const { session, cookieRecord } = resolved;
+  const record = deltaRecordsByDid.get(session.did);
+  const effectiveRecord: DeltaAuthRecord = record || {
+    did: session.did,
+    uid: session.uid,
+    username: session.username,
+    avatar: '',
+    cCode: '',
+    roles: [],
+    accCanisterId: session.accCanisterId,
+    appId: session.appId,
+    authStatus: 'verified',
+    authSource: 'delta_miniapp',
+    isSuperAdmin: session.did === DELTA_SUPER_ADMIN_DID && session.isSuperAdmin,
+    firstAuthenticatedAt: new Date(session.iat || Date.now()).toISOString(),
+    lastAuthenticatedAt: new Date(session.iat || Date.now()).toISOString(),
+    authCount: 1,
+  };
+  const nowMs = Date.now();
+  const nextExpMs = nowMs + DELTA_SESSION_TTL_MS;
+  if (cookieRecord) {
+    cookieRecord.lastSeenAtMs = nowMs;
+    cookieRecord.expiresAtMs = nextExpMs;
+    cookieRecord.username = effectiveRecord.username;
+    cookieRecord.uid = effectiveRecord.uid;
+    saveDeltaInteractionsToDisk();
+    const rawHandle = parseCookieValue(req, DELTA_SESSION_COOKIE_NAME);
+    if (rawHandle) {
+      emitDeltaSessionCookie(res, req, rawHandle, Math.floor(DELTA_SESSION_TTL_MS / 1000));
+    }
+  }
+  const renewed = signDeltaSession(effectiveRecord, session.jti || undefined, nextExpMs);
+  const firebaseCustomToken = mintFirebaseCustomToken(effectiveRecord);
+  const cloudBridgeMode = firebaseCustomToken ? 'firebase_custom_token' : 'render_session_bridge';
+
+  res.json({
+    verified: true,
+    sessionToken: renewed.token,
+    expiresAt: renewed.exp,
+    cloudBridgeMode,
+    ...(firebaseCustomToken ? { firebaseCustomToken } : {}),
+    user: buildDeltaSessionUserResponse(effectiveRecord, session.isSuperAdmin),
+  });
+}
+
+function handleDeltaLogout(req: Request, res: Response): void {
+  const bearerToken = extractBearerToken(req);
+  const hasCookie = Boolean(parseCookieValue(req, DELTA_SESSION_COOKIE_NAME));
+  if (!bearerToken && hasCookie && !verifyCsrfForCookieMutation(req)) {
+    res.status(403).json({ ok: false, error: 'Forbidden request origin.' });
+    return;
+  }
+
+  let mutated = false;
+  const nowMs = Date.now();
+
+  if (bearerToken) {
+    const bearerSession = verifyDeltaSession(bearerToken);
+    if (bearerSession?.jti) {
+      revokedDeltaSessionJtis.set(bearerSession.jti, Math.max(bearerSession.exp, nowMs + DELTA_SESSION_TTL_MS));
+      mutated = true;
+      for (const [hash, rec] of deltaPersistentSessionsByHash.entries()) {
+        if (rec.jti === bearerSession.jti) {
+          deltaPersistentSessionsByHash.delete(hash);
+        }
+      }
+    }
+  }
+
+  const rawHandle = parseCookieValue(req, DELTA_SESSION_COOKIE_NAME);
+  if (rawHandle) {
+    const idHash = hashSessionHandle(rawHandle);
+    const cookieRec = deltaPersistentSessionsByHash.get(idHash);
+    if (cookieRec) {
+      revokedDeltaSessionJtis.set(cookieRec.jti, Math.max(cookieRec.expiresAtMs, nowMs + DELTA_SESSION_TTL_MS));
+      deltaPersistentSessionsByHash.delete(idHash);
+      mutated = true;
+    }
+  }
+
+  if (mutated) {
+    saveDeltaInteractionsToDisk();
+  }
+  clearDeltaSessionCookie(res, req);
+  res.json({ ok: true, signedOut: true });
 }
 
 function handleDeltaProfileUpdate(req: Request, res: Response): void {
@@ -1741,11 +2141,16 @@ function handleCreateDeltaComment(req: Request, res: Response): void {
     contentId?: unknown;
     parentId?: unknown;
     body?: unknown;
+    clientRequestId?: unknown;
   };
   const contentType = String(body.contentType || '').trim() as DeltaCommentContentType;
   const contentId = String(body.contentId || '').trim();
   const parentId = typeof body.parentId === 'string' ? body.parentId.trim() : '';
   const text = typeof body.body === 'string' ? body.body.trim().slice(0, 2000) : '';
+  const clientRequestId =
+    typeof body.clientRequestId === 'string' && /^[a-zA-Z0-9_-]{8,80}$/.test(body.clientRequestId.trim())
+      ? body.clientRequestId.trim()
+      : '';
 
   if (!VALID_COMMENT_CONTENT_TYPES.has(contentType) || !isSafeInteractionId(contentId)) {
     res.status(400).json({ error: 'Valid contentType and contentId are required.' });
@@ -1758,6 +2163,21 @@ function handleCreateDeltaComment(req: Request, res: Response): void {
   if (!text) {
     res.status(400).json({ error: 'Comment text cannot be empty.' });
     return;
+  }
+
+  // Idempotency guard: retries/double-taps carrying the same clientRequestId return the existing comment.
+  if (clientRequestId) {
+    for (const existing of deltaCommentsById.values()) {
+      if (
+        existing.authorDid === session.did &&
+        existing.contentType === contentType &&
+        existing.contentId === contentId &&
+        existing.clientRequestId === clientRequestId
+      ) {
+        res.status(200).json({ comment: existing, deduplicated: true });
+        return;
+      }
+    }
   }
 
   const record = deltaRecordsByDid.get(session.did);
@@ -1778,6 +2198,7 @@ function handleCreateDeltaComment(req: Request, res: Response): void {
     status: 'visible',
     edited: false,
     source: 'delta_cloud',
+    ...(clientRequestId ? { clientRequestId } : {}),
     createdAtIso: nowIso,
     updatedAtIso: nowIso,
   };
@@ -3123,9 +3544,10 @@ async function startServer(): Promise<void> {
     if (isAuthScopedPath) {
       if (requestOrigin && isAllowedAuthOrigin(requestOrigin, allowedList)) {
         res.setHeader('Access-Control-Allow-Origin', requestOrigin);
+        res.setHeader('Access-Control-Allow-Credentials', 'true');
         res.setHeader('Vary', 'Origin');
       }
-      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With');
     } else if (allowedList.length === 0) {
       res.setHeader('Access-Control-Allow-Origin', '*');
       res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
@@ -3156,6 +3578,14 @@ async function startServer(): Promise<void> {
 
   app.get('/api/delta/session', (req, res) => {
     handleDeltaSession(req, res);
+  });
+
+  app.post('/api/delta/session/refresh', (req, res) => {
+    handleDeltaSessionRefresh(req, res);
+  });
+
+  app.post('/api/delta/logout', (req, res) => {
+    handleDeltaLogout(req, res);
   });
 
   app.post('/api/delta/profile', (req, res) => {

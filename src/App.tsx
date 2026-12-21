@@ -204,6 +204,7 @@ const AppShell: React.FC = () => {
     effectiveLikeOwnerId,
     effectiveNotificationsEnabled,
     effectiveNotificationPreferences,
+    bootstrapDeltaAuth,
     startDeltaAuth,
   } = useAuth();
   const { t } = useI18n();
@@ -468,13 +469,13 @@ const AppShell: React.FC = () => {
     };
   }, [splashVisible, startupError, startupAttempt]);
 
-  // Start Delta Authentication strictly AFTER the initial loading screen completes.
+  // Restore persistent Delta session (or start first-time auth) strictly AFTER splash completes.
   useEffect(() => {
     if (splashVisible || !initialBootDoneRef.current) return;
     if (!isDeltaEnv || deltaAuthAttempted) return;
     setDeltaBannerDismissed(false);
-    void startDeltaAuth();
-  }, [deltaAuthAttempted, isDeltaEnv, splashVisible, startDeltaAuth]);
+    void bootstrapDeltaAuth();
+  }, [bootstrapDeltaAuth, deltaAuthAttempted, isDeltaEnv, splashVisible]);
 
   // Sync browser hash navigation (refresh / back / forward / shared links)
   useEffect(() => {

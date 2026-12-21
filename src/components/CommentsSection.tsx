@@ -94,6 +94,9 @@ export const CommentsSection: React.FC<CommentsSectionProps> = ({
   const [replyToId, setReplyToId] = useState<string | null>(null);
   const [replyBody, setReplyBody] = useState('');
   const [error, setError] = useState<string | null>(null);
+  const submitLockRef = useRef(false);
+  const draftReqRef = useRef<{ text: string; id: string } | null>(null);
+  const replyReqRef = useRef<{ parentId: string; text: string; id: string } | null>(null);
 
   // Per-comment translation state
   const [openMenuCommentId, setOpenMenuCommentId] = useState<string | null>(null);
@@ -423,9 +426,25 @@ export const CommentsSection: React.FC<CommentsSectionProps> = ({
       return;
     }
     const text = (parentId ? replyBody : draft).trim();
-    if (!text) return;
+    if (!text || submitLockRef.current) return;
+    submitLockRef.current = true;
     setSubmitting(true);
     setError(null);
+    const makeRequestId = () => `cmt_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+    let clientRequestId: string;
+    if (parentId) {
+      if (replyReqRef.current && replyReqRef.current.parentId === parentId && replyReqRef.current.text === text) {
+        clientRequestId = replyReqRef.current.id;
+      } else {
+        clientRequestId = makeRequestId();
+        replyReqRef.current = { parentId, text, id: clientRequestId };
+      }
+    } else if (draftReqRef.current && draftReqRef.current.text === text) {
+      clientRequestId = draftReqRef.current.id;
+    } else {
+      clientRequestId = makeRequestId();
+      draftReqRef.current = { text, id: clientRequestId };
+    }
     try {
       if (user) {
         await createComment({
@@ -444,21 +463,25 @@ export const CommentsSection: React.FC<CommentsSectionProps> = ({
           contentId,
           parentId,
           body: text,
+          clientRequestId,
         });
       } else {
         onRequireAuth();
         return;
       }
       if (parentId) {
+        replyReqRef.current = null;
         setReplyBody('');
         setReplyToId(null);
       } else {
+        draftReqRef.current = null;
         setDraft('');
       }
       await load();
     } catch (err) {
       setError(err instanceof Error ? err.message : t('error.generic'));
     } finally {
+      submitLockRef.current = false;
       setSubmitting(false);
     }
   };
