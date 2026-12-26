@@ -512,6 +512,64 @@ export async function restoreDeltaSession(): Promise<DeltaRestoredSession | null
   }
 }
 
+/**
+ * Restores a persistent Delta session using a persisted Firebase Auth ID token
+ * containing verified Delta custom claims (`deltaVerified`, `deltaDid`).
+ * Used only when the cross-origin HttpOnly cookie is unavailable in mobile WebViews.
+ */
+export async function restoreDeltaSessionFromFirebase(
+  firebaseIdToken: string
+): Promise<DeltaRestoredSession | null> {
+  if (!firebaseIdToken) return null;
+  const apiBase = resolveBackendApiBaseUrl();
+  const endpoint = `${apiBase}/api/delta/session/from-firebase`;
+  const headers: Record<string, string> = {
+    Authorization: `Bearer ${firebaseIdToken}`,
+    [DELTA_CSRF_HEADER_NAME]: DELTA_CSRF_HEADER_VALUE,
+  };
+  let response: Response;
+  try {
+    response = await fetch(endpoint, {
+      method: 'POST',
+      credentials: 'include',
+      headers,
+    });
+  } catch {
+    try {
+      response = await fetch(endpoint, {
+        method: 'POST',
+        headers,
+      });
+    } catch {
+      return null;
+    }
+  }
+  if (!response.ok) return null;
+  try {
+    const payload = (await response.json()) as {
+      verified?: boolean;
+      sessionToken?: string;
+      expiresAt?: number;
+      cloudBridgeMode?: DeltaCloudBridgeMode;
+      firebaseCustomToken?: string;
+      user?: DeltaVerifiedUser;
+    };
+    if (!payload.verified || !payload.sessionToken || !payload.user?.did) return null;
+    return {
+      sessionToken: payload.sessionToken,
+      ...(typeof payload.expiresAt === 'number' ? { expiresAt: payload.expiresAt } : {}),
+      cloudBridgeMode: payload.cloudBridgeMode || 'firebase_custom_token',
+      ...(payload.firebaseCustomToken ? { firebaseCustomToken: payload.firebaseCustomToken } : {}),
+      user: {
+        ...payload.user,
+        avatar: safeAvatarUrl(payload.user.avatar),
+      },
+    };
+  } catch {
+    return null;
+  }
+}
+
 export type RefreshDeltaSessionResult =
   | { status: 'ok'; session: DeltaRestoredSession }
   | { status: 'unauthorized' }

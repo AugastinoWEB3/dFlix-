@@ -541,6 +541,23 @@ const AppShell: React.FC = () => {
     }
   }, []);
 
+  const lastCountsRefreshRef = useRef<number>(Date.now());
+  useEffect(() => {
+    const onVisibility = () => {
+      if (document.visibilityState !== 'visible') return;
+      if (Date.now() - lastCountsRefreshRef.current < 5 * 60 * 1000) return;
+      lastCountsRefreshRef.current = Date.now();
+      void fetchDeltaCloudLikeCounts()
+        .then((counts) => setDeltaLikeCounts(counts))
+        .catch(() => undefined);
+      void fetchDeltaViewCounts()
+        .then((counts) => setDeltaViewCounts(counts))
+        .catch(() => undefined);
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => document.removeEventListener('visibilitychange', onVisibility);
+  }, []);
+
   useEffect(() => {
     if (!authReady || !user || !isSuperAdmin) return;
     let cancelled = false;

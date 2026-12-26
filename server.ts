@@ -1486,48 +1486,61 @@ async function getGooglePublicCerts(): Promise<Record<string, string>> {
   }
 }
 
-async function verifyFirebaseSuperAdminToken(idToken: string): Promise<boolean> {
+interface VerifiedFirebaseIdTokenPayload {
+  aud?: string;
+  iss?: string;
+  sub?: string;
+  exp?: number;
+  iat?: number;
+  email?: string;
+  email_verified?: boolean;
+  deltaVerified?: boolean;
+  deltaDid?: string;
+  deltaSuperAdmin?: boolean;
+  deltaCanisterId?: string;
+  deltaAppId?: number;
+}
+
+async function verifyFirebaseIdToken(idToken: string): Promise<VerifiedFirebaseIdTokenPayload | null> {
   const parts = idToken.split('.');
-  if (parts.length !== 3) return false;
+  if (parts.length !== 3) return null;
   const [headerB64, payloadB64, sigB64] = parts;
-  if (!headerB64 || !payloadB64 || !sigB64) return false;
+  if (!headerB64 || !payloadB64 || !sigB64) return null;
 
   try {
     const header = JSON.parse(base64UrlDecode(headerB64)) as { alg?: string; kid?: string };
     if (header.alg !== 'RS256' || typeof header.kid !== 'string' || !header.kid) {
-      return false;
+      return null;
     }
     const certs = await getGooglePublicCerts();
     const cert = certs[header.kid];
-    if (!cert) return false;
+    if (!cert) return null;
 
     const verifier = crypto.createVerify('RSA-SHA256');
     verifier.update(`${headerB64}.${payloadB64}`);
     verifier.end();
     const signatureValid = verifier.verify(cert, Buffer.from(sigB64, 'base64url'));
-    if (!signatureValid) return false;
+    if (!signatureValid) return null;
 
-    const payload = JSON.parse(base64UrlDecode(payloadB64)) as {
-      aud?: string;
-      iss?: string;
-      sub?: string;
-      exp?: number;
-      iat?: number;
-      email?: string;
-      email_verified?: boolean;
-    };
+    const payload = JSON.parse(base64UrlDecode(payloadB64)) as VerifiedFirebaseIdTokenPayload;
     const nowSec = Math.floor(Date.now() / 1000);
-    if (payload.aud !== FIREBASE_PROJECT_ID) return false;
-    if (payload.iss !== `https://securetoken.google.com/${FIREBASE_PROJECT_ID}`) return false;
-    if (typeof payload.sub !== 'string' || !payload.sub.trim()) return false;
-    if (typeof payload.exp !== 'number' || payload.exp <= nowSec) return false;
-    if (typeof payload.iat === 'number' && payload.iat > nowSec + 300) return false;
-    if (payload.email_verified !== true) return false;
-    const email = typeof payload.email === 'string' ? payload.email.trim().toLowerCase() : '';
-    return BOOTSTRAP_ADMIN_EMAILS.includes(email);
+    if (payload.aud !== FIREBASE_PROJECT_ID) return null;
+    if (payload.iss !== `https://securetoken.google.com/${FIREBASE_PROJECT_ID}`) return null;
+    if (typeof payload.sub !== 'string' || !payload.sub.trim()) return null;
+    if (typeof payload.exp !== 'number' || payload.exp <= nowSec) return null;
+    if (typeof payload.iat === 'number' && payload.iat > nowSec + 300) return null;
+    return payload;
   } catch {
-    return false;
+    return null;
   }
+}
+
+async function verifyFirebaseSuperAdminToken(idToken: string): Promise<boolean> {
+  const payload = await verifyFirebaseIdToken(idToken);
+  if (!payload) return false;
+  if (payload.email_verified !== true) return false;
+  const email = typeof payload.email === 'string' ? payload.email.trim().toLowerCase() : '';
+  return BOOTSTRAP_ADMIN_EMAILS.includes(email);
 }
 
 function extractBearerToken(req: Request): string {
@@ -1943,6 +1956,74 @@ function handleDeltaSessionRefresh(req: Request, res: Response): void {
     cloudBridgeMode,
     ...(firebaseCustomToken ? { firebaseCustomToken } : {}),
     user: buildDeltaSessionUserResponse(effectiveRecord, session.isSuperAdmin),
+  });
+}
+
+/**
+ * Restores a persistent Delta session from a verified Firebase ID token whose
+ * custom claims prove prior server-side Delta Account Canister verification.
+ * Enables seamless session recovery in mobile WebViews that purge third-party cookies.
+ */
+async function handleDeltaSessionFromFirebase(req: Request, res: Response): Promise<void> {
+  const token = extractBearerToken(req);
+  if (!token) {
+    res.status(401).json({ verified: false, error: 'Firebase ID token is required.' });
+    return;
+  }
+  const payload = await verifyFirebaseIdToken(token);
+  if (!payload) {
+    res.status(401).json({ verified: false, error: 'Invalid or expired Firebase ID token.' });
+    return;
+  }
+  const deltaDid = typeof payload.deltaDid === 'string' ? payload.deltaDid.trim() : '';
+  if (
+    payload.deltaVerified !== true ||
+    !deltaDid ||
+    deltaDid.length > 128 ||
+    payload.sub !== `delta_${deltaDid}`
+  ) {
+    res.status(403).json({ verified: false, error: 'Firebase token is not a verified Delta identity.' });
+    return;
+  }
+
+  const existing = deltaRecordsByDid.get(deltaDid);
+  const nowIso = new Date().toISOString();
+  const isSuperAdmin = deltaDid === DELTA_SUPER_ADMIN_DID && payload.deltaSuperAdmin === true;
+  const effectiveRecord: DeltaAuthRecord = existing
+    ? {
+        ...existing,
+        isSuperAdmin,
+        authStatus: 'verified',
+        authSource: 'delta_miniapp',
+      }
+    : {
+        did: deltaDid,
+        uid: deltaDid,
+        username: `Delta ${deltaDid.slice(0, 6)}`,
+        avatar: '',
+        cCode: '',
+        roles: [],
+        accCanisterId:
+          typeof payload.deltaCanisterId === 'string' ? payload.deltaCanisterId.trim() : '',
+        appId:
+          typeof payload.deltaAppId === 'number' && Number.isInteger(payload.deltaAppId) && payload.deltaAppId > 0
+            ? payload.deltaAppId
+            : getConfiguredDeltaAppId() || 0,
+        authStatus: 'verified',
+        authSource: 'delta_miniapp',
+        isSuperAdmin,
+        firstAuthenticatedAt: nowIso,
+        lastAuthenticatedAt: nowIso,
+        authCount: 1,
+      };
+
+  const issued = issueDeltaPersistentSession(effectiveRecord, res, req);
+  res.json({
+    verified: true,
+    sessionToken: issued.sessionToken,
+    expiresAt: issued.expiresAtMs,
+    cloudBridgeMode: 'firebase_custom_token',
+    user: buildDeltaSessionUserResponse(effectiveRecord, isSuperAdmin),
   });
 }
 
@@ -3582,6 +3663,10 @@ async function startServer(): Promise<void> {
 
   app.post('/api/delta/session/refresh', (req, res) => {
     handleDeltaSessionRefresh(req, res);
+  });
+
+  app.post('/api/delta/session/from-firebase', (req, res) => {
+    void handleDeltaSessionFromFirebase(req, res);
   });
 
   app.post('/api/delta/logout', (req, res) => {

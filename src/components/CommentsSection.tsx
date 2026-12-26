@@ -27,6 +27,7 @@ import {
   deleteDeltaCloudComment,
   editDeltaCloudComment,
   fetchDeltaCloudComments,
+  fetchDeltaCloudLikeCounts,
   moderateDeltaCloudComment,
   toggleDeltaCloudLike,
 } from '../services/deltaAuthService';
@@ -89,6 +90,7 @@ export const CommentsSection: React.FC<CommentsSectionProps> = ({
   const [draft, setDraft] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [likingCommentIds, setLikingCommentIds] = useState<Set<string>>(() => new Set());
+  const [deltaCommentLikeCounts, setDeltaCommentLikeCounts] = useState<Record<string, number>>({});
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editBody, setEditBody] = useState('');
   const [replyToId, setReplyToId] = useState<string | null>(null);
@@ -122,12 +124,13 @@ export const CommentsSection: React.FC<CommentsSectionProps> = ({
       const modBearer = isContentAdmin
         ? deltaSessionToken || (await getAdminBearerToken().catch(() => null))
         : null;
-      const [firestoreRes, deltaRes] = await Promise.all([
+      const [firestoreRes, deltaRes, likeCountsRes] = await Promise.all([
         fetchComments(contentType, contentId, Boolean(user && isContentAdmin)).catch(() => [] as CommentItem[]),
         fetchDeltaCloudComments(contentType, contentId, {
           includeHidden: isContentAdmin && Boolean(modBearer),
           bearerToken: modBearer,
         }).catch(() => [] as CommentItem[]),
+        fetchDeltaCloudLikeCounts().catch(() => ({} as Record<string, number>)),
       ]);
       const mergedMap = new Map<string, CommentItem>();
       firestoreRes.forEach((item) => {
@@ -139,6 +142,7 @@ export const CommentsSection: React.FC<CommentsSectionProps> = ({
       const merged = Array.from(mergedMap.values()).sort(
         (a, b) => commentTimestampMs(b) - commentTimestampMs(a)
       );
+      setDeltaCommentLikeCounts(likeCountsRes);
       setComments(merged);
       setError(null);
     } catch {
@@ -551,13 +555,19 @@ export const CommentsSection: React.FC<CommentsSectionProps> = ({
       } else if (deltaSessionToken) {
         const res = await toggleDeltaCloudLike(deltaSessionToken, 'comment', comment.id);
         onLikeChanged(res.likeKey, res.liked);
-        setComments((prev) =>
-          prev.map((c) =>
-            c.id === comment.id
-              ? { ...c, likesCount: Math.max(0, c.likesCount + (res.liked ? 1 : -1)) }
-              : c
-          )
-        );
+        setDeltaCommentLikeCounts((prev) => ({
+          ...prev,
+          [`comment_${comment.id}`]: Math.max(0, res.totalDeltaLikes),
+        }));
+        if (comment.source === 'delta_cloud') {
+          setComments((prev) =>
+            prev.map((c) =>
+              c.id === comment.id
+                ? { ...c, likesCount: Math.max(0, res.totalDeltaLikes) }
+                : c
+            )
+          );
+        }
       } else if (user && comment.source === 'delta_cloud') {
         const likeKey = `${effectiveLikeOwnerId}_comment_${comment.id}`;
         const nowLiked = await toggleLike('comment', comment.id);
@@ -822,7 +832,11 @@ export const CommentsSection: React.FC<CommentsSectionProps> = ({
                 }`}
               >
                 <Heart className={`w-3.5 h-3.5 ${isLiked ? 'fill-current' : ''}`} />
-                <span className="tabular-nums">{c.likesCount}</span>
+                <span className="tabular-nums">
+                  {c.source === 'delta_cloud'
+                    ? c.likesCount
+                    : c.likesCount + (deltaCommentLikeCounts[`comment_${c.id}`] || 0)}
+                </span>
               </button>
 
               {!isReply && (

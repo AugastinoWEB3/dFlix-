@@ -22,6 +22,7 @@ import {
   refreshDeltaSession,
   requestDeltaIdentToken,
   restoreDeltaSession,
+  restoreDeltaSessionFromFirebase,
   setDeltaExplicitSignOut,
   syncDeltaProfileWithBackend,
   updateDeltaNotificationPreferences,
@@ -152,6 +153,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const deltaLastRefreshAtRef = useRef<number>(0);
   const deltaUserRef = useRef<DeltaVerifiedUser | null>(null);
   deltaUserRef.current = deltaUser;
+  const authReadyRef = useRef(false);
+  const authReadyWaitersRef = useRef<Array<() => void>>([]);
 
   const { theme, setTheme } = useTheme();
   const { language, setLanguage } = useI18n();
@@ -310,6 +313,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         setIsDeltaVerifiedFirebase(false);
         setHasFirebaseDeltaSuperAdminClaim(false);
       }
+      if (!authReadyRef.current) {
+        authReadyRef.current = true;
+        const waiters = authReadyWaitersRef.current.splice(0);
+        waiters.forEach((resolve) => resolve());
+      }
       setAuthReady(true);
     });
     return unsub;
@@ -419,7 +427,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
       // Complete official Firebase Custom Auth bridge automatically if the backend
       // minted a signed Firebase Custom Token (FIREBASE_SERVICE_ACCOUNT_JSON configured).
-      if (params.firebaseCustomToken) {
+      if (params.firebaseCustomToken && auth.currentUser?.uid !== `delta_${params.user.did}`) {
         try {
           await signInWithCustomToken(auth, params.firebaseCustomToken);
         } catch {
@@ -562,7 +570,35 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setDeltaAuthError(null);
     let restored = false;
     try {
-      const existing = await restoreDeltaSession();
+      let existing = await restoreDeltaSession();
+      if (!existing && !hasDeltaExplicitSignOut()) {
+        // Wait for Firebase Auth IndexedDB persistence to settle before falling back to an interactive prompt.
+        if (!authReadyRef.current) {
+          await new Promise<void>((resolve) => {
+            const timer = window.setTimeout(resolve, 2500);
+            authReadyWaitersRef.current.push(() => {
+              window.clearTimeout(timer);
+              resolve();
+            });
+          });
+        }
+        const fbUser = auth.currentUser;
+        if (fbUser && !hasDeltaExplicitSignOut()) {
+          const tokenRes = await fbUser.getIdTokenResult().catch(() => null);
+          const deltaDidClaim =
+            typeof tokenRes?.claims?.deltaDid === 'string' ? tokenRes.claims.deltaDid.trim() : '';
+          if (
+            tokenRes?.claims?.deltaVerified === true &&
+            deltaDidClaim &&
+            fbUser.uid === `delta_${deltaDidClaim}`
+          ) {
+            const idToken = await fbUser.getIdToken().catch(() => '');
+            if (idToken) {
+              existing = await restoreDeltaSessionFromFirebase(idToken);
+            }
+          }
+        }
+      }
       if (existing && !hasDeltaExplicitSignOut()) {
         restored = true;
         await hydrateVerifiedDeltaSession({
